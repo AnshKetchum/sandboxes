@@ -314,7 +314,18 @@ class RawSandbox(ABC):
             data = await self._download(tmp)
             await self.exec(f"rm -f {tmp}", timeout=60)
             dst.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r") as tar:
-                tar.extractall(str(dst))
+            extract_inside(data, dst)
             return
         dst.write_bytes(await self._download(remote) or b"")
+
+
+def extract_inside(data: bytes, dst: Path) -> None:
+    """Extract a tar the sandbox made into dst, skipping every member tarfile's `data` filter refuses (absolute or `..`
+    paths, links that leave dst, devices): whoever runs in the sandbox writes that tar, so it must not reach the host
+    outside dst."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r") as tar:
+        for member in tar:
+            try:
+                tar.extract(member, str(dst), filter="data")
+            except tarfile.FilterError:
+                continue
