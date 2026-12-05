@@ -426,12 +426,15 @@ class DockerProvider(SandboxProvider):
         res = self._docker(*self._compose, "stop", "-t", "3", service, timeout=timeout)
         return res.returncode == 0
 
-    def start_compose_service(self, service: str, *, timeout: float = 60.0) -> bool:
-        """Restart one previously stopped sidecar service in this compose stack."""
+    def start_compose_service(self, service: str, *, timeout: float = 120.0) -> bool:
+        """Restart one previously stopped sidecar service and wait for its healthcheck (if any)."""
         if not self._compose or service == "main":
             return False
         res = self._docker(*self._compose, "start", service, timeout=timeout)
-        return res.returncode == 0
+        if res.returncode != 0:
+            return False
+        wait_res = self._docker(*self._compose, "up", "-d", "--no-deps", "--no-recreate", "--wait", service, timeout=timeout)
+        return wait_res.returncode == 0 or self.is_compose_service_running(service)
 
     def _close_compose(self) -> None:
         # a renewed main is a one-off container of the project: remove it with the project
