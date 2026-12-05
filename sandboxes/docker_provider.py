@@ -14,6 +14,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -509,6 +510,11 @@ class DockerProvider(SandboxProvider):
                 if res.returncode != 0:
                     raise SandboxOpenError(f"put_file({remote_path}) {label} failed: {_tail(res.stderr or res.stdout, 1000)}")
         else:
+            parent = posixpath.dirname(remote_path)
+            if parent and parent not in ("/", "."):
+                r0 = self._docker("exec", "--user", "root", name, "mkdir", "-p", parent, timeout=30)
+                if r0.returncode != 0:
+                    raise SandboxOpenError(f"put_file({remote_path}) mkdir failed: {_tail(r0.stderr or r0.stdout, 1000)}")
             r1 = self._docker("cp", self._host_path(local_path), f"{name}:{remote_path}", timeout=300)
             r2 = self._docker("exec", "--user", "root", name, "chmod", perm, remote_path, timeout=30)
             for label, res in (("cp", r1), ("chmod", r2)):
