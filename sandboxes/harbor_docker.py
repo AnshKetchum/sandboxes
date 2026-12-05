@@ -16,13 +16,15 @@ import json
 import os
 import shlex
 import time
+import tomllib
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import EnvironmentCapabilities, EnvironmentResourceCapabilities
 from harbor.environments.definition import effective_exec_cwd
 
+from .clean_room import CLEAN_ROOM_KEY, is_tests_upload_path, validate_clean_room_paths
 from .docker_provider import DockerProvider
 from .remote_docker_provider import RemoteDockerProvider
 from .harbor_raw import dockerfile_workdir
@@ -37,10 +39,14 @@ GRADING_RECORD = "grading_main.json"    # in the trial folder: which `main` the 
 class DockerHarborEnvironment(BaseEnvironment):
     LEDGER_NATIVE = False           # track_env records its cost-ledger entry (docker prices at 0)
 
-    def __init__(self, *args, lifetime_s: Optional[int] = None, labels: Optional[dict] = None, **kwargs):
+    def __init__(self, *args, lifetime_s: Optional[int] = None, labels: Optional[dict] = None,
+                 clean_room_paths: Optional[Sequence[str]] = None, **kwargs):
         # docker never ends a stack itself: the lifetime goes on its labels (sandboxes.lifetime_s) for cleanup by age
         self._lifetime_s = lifetime_s
         self.labels = {**dict(labels or {}), **({"sandboxes.lifetime_s": str(lifetime_s)} if lifetime_s else {})}
+        self._explicit_clean_room_paths = (
+            validate_clean_room_paths(list(clean_room_paths)) if clean_room_paths is not None else None
+        )
         self.provider: Optional[DockerProvider] = None
         self._renewed = False
         super().__init__(*args, **kwargs)
@@ -100,33 +106,72 @@ class DockerHarborEnvironment(BaseEnvironment):
             raise RuntimeError("Sandbox not found. Please start the environment first.")
         return self.provider
 
-    def renew_for_grading(self, target: str) -> None:
-        """Grading starts when the verifier uploads the tests to /tests (harbor's and euphoria's verifiers both do, right
-        before test.sh): a compose task is then graded in a fresh `main` on the same stack, so nothing the solver did
-        inside its workstation (/etc/hosts, a fake service on localhost, the tools the grader runs) reaches the grade,
-        while the services keep the state it left."""
-        if self._renewed or not self.uses_compose or not str(target).rstrip("/").startswith(TESTS_DIR):
-            return
+    def get_clean_room_paths(self) -> list[str]:
+        """Paths to carry across `renew_main()`: explicit constructor argument, else `task.toml` `[metadata]`."""
+        if self._explicit_clean_room_paths is not None:
+            return list(self._explicit_clean_room_paths)
+        task_toml = Path(self.environment_dir).parent / "task.toml"
+        if not task_toml.is_file():
+            return []
+        try:
+            parsed = tomllib.loads(task_toml.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return []
+        raw = (parsed.get("metadata") or {}).get(CLEAN_ROOM_KEY)
+        if not raw:
+            return []
+        return validate_clean_room_paths(raw)
+
+    def perform_renew_main(self, carry_paths: Optional[Sequence[str]] = None, *,
+                           keep_archive: Optional[Path] = None, fail_on_record_error: bool = False) -> dict:
+        """Replace `main` on the running compose stack, optionally carrying validated `carry_paths`."""
         provider = self.require()
         solver_main = provider.raw_env
-        provider.renew_main()
-        # once a grading: a later upload into /tests before any command runs must not drop the tests already there;
-        # exec() clears it, so a grade after more work (a precheck's oracle run) gets a fresh main again
+        paths = validate_clean_room_paths(list(carry_paths)) if carry_paths is not None else self.get_clean_room_paths()
+        if paths or keep_archive is not None:
+            info = provider.renew_main(carry_paths=paths, keep_archive=keep_archive)
+        else:
+            info = provider.renew_main()
+        if not isinstance(info, dict):
+            info = {"solver_main": solver_main, "grading_main": provider.raw_env, "carried_paths": []}
         self._renewed = True
-        self._record_grading_main(solver_main, provider.raw_env)
+        self._record_grading_main(solver_main, provider.raw_env, info=info, fail_on_error=fail_on_record_error)
+        return info
 
-    def _record_grading_main(self, solver_main: str, grading_main: str) -> None:
-        """Evidence in the trial folder that each grade comes from a fresh `main`, not the one the work ran in: one
-        entry per renewal. A record that cannot be written never fails the grade."""
+    async def renew_main(self, carry_paths: Optional[Sequence[str]] = None, *,
+                         keep_archive: Optional[Path] = None) -> dict:
+        """Explicit clean-room renewal for compose stacks (used by euphoria before uploading `/tests`)."""
+        return await asyncio.to_thread(
+            self.perform_renew_main, carry_paths, keep_archive=keep_archive, fail_on_record_error=True
+        )
+
+    def renew_for_grading(self, target: str) -> None:
+        """Grading starts when the verifier uploads the tests to /tests (harbor's and euphoria's verifiers both do, right
+        before test.sh): a compose task is then graded in a fresh `main` on the same stack, carrying only validated
+        `clean_room_paths` (empty for service-only tasks), while sidecar services keep the state the solver left."""
+        if self._renewed or not self.uses_compose or not is_tests_upload_path(target):
+            return
+        self.perform_renew_main()
+
+    def _record_grading_main(self, solver_main: str, grading_main: str, *,
+                             info: Optional[dict] = None, fail_on_error: bool = False) -> None:
+        """Evidence in the trial folder that each grade comes from a fresh `main`, not the one the work ran in."""
         trial_dir = getattr(getattr(self, "trial_paths", None), "trial_dir", None)
         if trial_dir is None or not Path(trial_dir).is_dir():
             return
         record = Path(trial_dir) / GRADING_RECORD
+        entry = {"solver_main": solver_main, "grading_main": grading_main, "renewed_at": time.time()}
+        if isinstance(info, dict):
+            for key in ("carried_paths", "members", "bytes", "dropped_count", "archive_sha256"):
+                if key in info:
+                    entry[key] = info[key]
         try:
             entries = json.loads(record.read_text()) if record.is_file() else []
-            entries.append({"solver_main": solver_main, "grading_main": grading_main, "renewed_at": time.time()})
+            entries.append(entry)
             record.write_text(json.dumps(entries, indent=1))
         except (OSError, ValueError) as e:
+            if fail_on_error:
+                raise RuntimeError(f"could not record grading_main.json: {e!r}") from e
             print(f"[sandboxes] harbor_docker: could not record the grading main: {e!r}", flush=True)
 
     async def upload_file(self, source_path, target_path: str):
@@ -155,11 +200,19 @@ class DockerHarborEnvironment(BaseEnvironment):
 
     async def exec(self, command: str, cwd: Optional[str] = None, env: Optional[dict[str, str]] = None,
                    timeout_sec: Optional[int] = None, user=None) -> ExecResult:
-        self._renewed = False       # work after the tests went in: the next grade needs a fresh main again
+        # Keep `_renewed` across harmless verifier setup commands (`rm -f /logs/verifier/reward.txt`,
+        # `mkdir -p /logs/verifier`) executed between explicit `renew_main()` and `upload_dir("/tests")`.
+        stripped = (command or "").strip()
+        if not (self._renewed and stripped.startswith(("rm -f /logs/verifier", "mkdir -p /logs/verifier"))):
+            self._renewed = False
+        resolved_user = self._resolve_user(user)
         full = self.get_command(command, env, user)
         workdir = effective_exec_cwd(cwd, self.task_env_config.workdir, self.get_workdir())
-        result = await asyncio.to_thread(self.require().run_command, full, timeout=timeout_sec or EXEC_TIMEOUT_S, cwd=workdir)
-        return ExecResult(stdout=result.output, stderr="", return_code=124 if result.timed_out else result.exit_code)
+        run_kwargs: dict = dict(timeout=timeout_sec if timeout_sec is not None else EXEC_TIMEOUT_S, cwd=workdir)
+        if resolved_user is not None and str(resolved_user) in ("root", "0"):
+            run_kwargs["user"] = "root"
+        result = await asyncio.to_thread(self.require().run_command, full, **run_kwargs)
+        return ExecResult(stdout=result.output, stderr="", return_code=124 if result.timed_out else (result.exit_code or 0))
 
 
 class RemoteDockerHarborEnvironment(DockerHarborEnvironment):

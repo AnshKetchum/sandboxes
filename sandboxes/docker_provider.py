@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -22,12 +23,14 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import ClassVar, Optional, Union
+from typing import ClassVar, Optional, Sequence, Union
 
 import yaml
 
 from .base import SandboxProvider
 from .buildctx import context_digest, resolve_dockerfile
+from .clean_room import (DEFAULT_MAX_BYTES, filter_archive, get_unpack_command,
+                         merge_docker_cp_archives, validate_clean_room_paths)
 from .errors import BuildError, ImageBuildError, PushError, SandboxNotOpenError, SandboxOpenError
 from .models import BuildResult, CommandResult, DependencyEntry, PushResult, SandboxProviderConfig
 
@@ -36,6 +39,10 @@ from .models import BuildResult, CommandResult, DependencyEntry, PushResult, San
 # one rebuild-and-retry rather than surfacing immediately. Kept in sync with
 # euphoria's own `_IMAGE_GONE_RE` (euphoria/api.py) by inspection, not import
 # (this package has no euphoria dependency).
+CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+RENEW_ARCHIVE_REMOTE = "/tmp/sandboxes-clean-room.tar"
+CP_MISSING_RE = re.compile(r"Could not find the file|No such container:path|lstat .*: no such file", re.I)
+
 _IMAGE_GONE_RE = re.compile(
     r"Unable to find image|No such image|pull access denied|"
     r"repository .* does not exist|manifest unknown|not found: manifest|"
@@ -129,9 +136,30 @@ class DockerProvider(SandboxProvider):
         """`path` on this machine as the docker host sees it: the same path here."""
         return str(path)
 
-    def _fetch(self, source: str, local_path: Union[str, Path]) -> None:
+    def _fetch(self, source: str, local_path: Union[str, Path], *, timeout: float = 300.0) -> None:
         """`docker cp` a container's path (`name:path`) to `local_path` on this machine."""
-        self._docker("cp", source, str(local_path), timeout=60)
+        r = self._docker("cp", source, str(local_path), timeout=timeout)
+        if r.returncode != 0:
+            raise SandboxOpenError(f"docker cp {source} failed: {_tail(r.stderr or r.stdout, 1000)}")
+
+    def export_container_path_tar(self, container: str, remote_path: str, local_tar: Path, *,
+                                  timeout: float = 300.0) -> bool:
+        """Stream `container:remote_path` as a tar file via host-side `docker cp -` (executes no solver binaries)."""
+        local_tar.parent.mkdir(parents=True, exist_ok=True)
+        with local_tar.open("wb") as handle:
+            proc = subprocess.run(
+                ["docker", "cp", f"{container}:{remote_path}", "-"],
+                stdout=handle,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+        if proc.returncode == 0:
+            return True
+        local_tar.unlink(missing_ok=True)
+        err = proc.stderr.decode("utf-8", errors="replace")
+        if CP_MISSING_RE.search(err):
+            return False
+        raise SandboxOpenError(f"docker cp {container}:{remote_path} failed: {_tail(err, 1000)}")
 
     # -- lifecycle ------------------------------------------------------
 
@@ -310,20 +338,100 @@ class DockerProvider(SandboxProvider):
         self._opened_at = time.monotonic()
         self._closed_at = None
 
-    def renew_main(self) -> None:
-        """A compose stack's `main` replaced by a fresh container of its image, on the stack's network with its volumes and
-        the services as they are: what was changed inside `main` (its files, /etc/hosts, processes) is gone, what was
-        changed in the services stays. The old `main` is stopped. For grading a task whose state is in its services
-        where the solver could not have touched the grader's own tools."""
+    def renew_main(
+        self,
+        carry_paths: Sequence[str] = (),
+        *,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        keep_archive: Optional[Path] = None,
+    ) -> dict:
+        """Replace a compose stack's `main` with a fresh container beside the live sidecars.
+
+        Stops the solver's `main` FIRST (preventing network races and filesystem TOCTOU), optionally extracts
+        `carry_paths` via host-side `docker cp -` (executing zero solver-owned binaries) filtered through
+        `sandboxes.clean_room.filter_archive`, starts a fresh `main` (`--no-deps --use-aliases`), and unpacks the
+        sanitized archive as `root` via POSIX `sh`.
+        """
         if not self._compose:
             raise SandboxOpenError("renew_main: not a compose stack (open_from_compose)")
+        validated = validate_clean_room_paths(list(carry_paths)) if carry_paths else []
         old = self._require_open()
-        run = self._docker(*self._compose, "run", "-d", "--no-deps", "main", timeout=180)
-        fresh = run.stdout.strip().splitlines()[-1] if run.returncode == 0 and run.stdout.strip() else ""
-        if not fresh:
-            raise SandboxOpenError(f"docker compose run main failed: {_tail(run.stderr, 3000)}")
-        self._docker("stop", "-t", "5", old, timeout=60)
-        self._container_name = fresh
+        stop_res = self._docker("stop", "-t", "5", old, timeout=60)
+        if stop_res.returncode != 0:
+            kill_res = self._docker("kill", old, timeout=30)
+            if kill_res.returncode != 0:
+                raise SandboxOpenError(
+                    f"renew_main: failed stopping solver main {old}: "
+                    f"{_tail(stop_res.stderr or kill_res.stderr, 1000)}"
+                )
+
+        summary: dict = {"members": 0, "bytes": 0, "dropped_count": 0, "dropped": [], "archive_sha256": ""}
+        with tempfile.TemporaryDirectory(prefix="sbx-cleanroom-") as tmp:
+            tmp_dir = Path(tmp)
+            clean_tar = tmp_dir / "clean.tar"
+            if validated:
+                exported: list[tuple[str, Path]] = []
+                for idx, path in enumerate(validated):
+                    part = tmp_dir / f"part_{idx}.tar"
+                    if self.export_container_path_tar(old, path, part, timeout=300.0):
+                        exported.append((path, part))
+                raw_tar = tmp_dir / "raw.tar"
+                merge_docker_cp_archives(exported, raw_tar)
+                summary = filter_archive(raw_tar, clean_tar, validated, max_bytes=max_bytes)
+                if keep_archive is not None:
+                    keep_archive.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(clean_tar, keep_archive)
+
+            run = self._docker(*self._compose, "run", "-d", "--no-deps", "--use-aliases", "main", timeout=180)
+            fresh = ""
+            if run.returncode == 0:
+                for line in reversed(run.stdout.splitlines()):
+                    candidate = line.strip()
+                    if CONTAINER_ID_RE.fullmatch(candidate):
+                        fresh = candidate
+                        break
+            if not fresh:
+                raise SandboxOpenError(
+                    f"docker compose run main failed: {_tail(run.stderr or run.stdout, 3000)}"
+                )
+            self._container_name = fresh
+
+            if validated:
+                self.put_file(clean_tar, RENEW_ARCHIVE_REMOTE, permissions="600")
+                unpack_cmd = get_unpack_command(validated, RENEW_ARCHIVE_REMOTE)
+                unpack_res = self.run_command(unpack_cmd, timeout=300.0, cwd="/", user="root", shell="sh -c")
+                if unpack_res.exit_code != 0:
+                    raise SandboxOpenError(
+                        f"renew_main: unpack exited {unpack_res.exit_code}: {_tail(unpack_res.output, 1500)}"
+                    )
+
+        return {
+            "solver_main": old,
+            "grading_main": fresh,
+            "carried_paths": validated,
+            **summary,
+        }
+
+    def is_compose_service_running(self, service: str, *, timeout: float = 30.0) -> bool:
+        """Return True iff `service` currently has a running container in this compose stack."""
+        if not self._compose:
+            return False
+        res = self._docker(*self._compose, "ps", "-q", "--status", "running", service, timeout=timeout)
+        return res.returncode == 0 and bool(res.stdout.strip())
+
+    def stop_compose_service(self, service: str, *, timeout: float = 30.0) -> bool:
+        """Stop one sidecar service in this compose stack (for live kill-sidecar dependency checks)."""
+        if not self._compose or service == "main":
+            return False
+        res = self._docker(*self._compose, "stop", "-t", "3", service, timeout=timeout)
+        return res.returncode == 0
+
+    def start_compose_service(self, service: str, *, timeout: float = 60.0) -> bool:
+        """Restart one previously stopped sidecar service in this compose stack."""
+        if not self._compose or service == "main":
+            return False
+        res = self._docker(*self._compose, "start", service, timeout=timeout)
+        return res.returncode == 0
 
     def _close_compose(self) -> None:
         # a renewed main is a one-off container of the project: remove it with the project
@@ -391,12 +499,18 @@ class DockerProvider(SandboxProvider):
         default_perm = "755" if mode == "file" else "a+rwX"
         perm = permissions or default_perm
         if mode == "dir":
-            self._docker("exec", "--user", "root", name, "mkdir", "-p", remote_path, timeout=30)
-            self._docker("cp", self._host_path(Path(local_path)) + "/.", f"{name}:{remote_path}/", timeout=120)
-            self._docker("exec", "--user", "root", name, "chmod", "-R", perm, remote_path, timeout=30)
+            r1 = self._docker("exec", "--user", "root", name, "mkdir", "-p", remote_path, timeout=30)
+            r2 = self._docker("cp", self._host_path(Path(local_path)) + "/.", f"{name}:{remote_path}/", timeout=300)
+            r3 = self._docker("exec", "--user", "root", name, "chmod", "-R", perm, remote_path, timeout=60)
+            for label, res in (("mkdir", r1), ("cp", r2), ("chmod", r3)):
+                if res.returncode != 0:
+                    raise SandboxOpenError(f"put_file({remote_path}) {label} failed: {_tail(res.stderr or res.stdout, 1000)}")
         else:
-            self._docker("cp", self._host_path(local_path), f"{name}:{remote_path}", timeout=60)
-            self._docker("exec", "--user", "root", name, "chmod", perm, remote_path, timeout=20)
+            r1 = self._docker("cp", self._host_path(local_path), f"{name}:{remote_path}", timeout=300)
+            r2 = self._docker("exec", "--user", "root", name, "chmod", perm, remote_path, timeout=30)
+            for label, res in (("cp", r1), ("chmod", r2)):
+                if res.returncode != 0:
+                    raise SandboxOpenError(f"put_file({remote_path}) {label} failed: {_tail(res.stderr or res.stdout, 1000)}")
 
     def get_file(self, remote_path: str, local_path: Union[str, Path]) -> None:
         name = self._require_open()
@@ -411,11 +525,17 @@ class DockerProvider(SandboxProvider):
         *,
         timeout: float = 300.0,
         cwd: Optional[str] = None,
+        user: Optional[str] = None,
+        shell: str = "bash -lc",
     ) -> CommandResult:
         name = self._require_open()
         workdir = cwd or self._workdir
+        exec_args = ["exec"]
+        if user is not None:
+            exec_args.extend(["--user", str(user)])
+        exec_args.extend(["-w", workdir, name, *shlex.split(shell), command])
         try:
-            r = self._docker("exec", "-w", workdir, name, "bash", "-lc", command, timeout=timeout)
+            r = self._docker(*exec_args, timeout=timeout)
         except subprocess.TimeoutExpired:
             return CommandResult(exit_code=None, output="", timed_out=True)
         return CommandResult(exit_code=r.returncode, output=_tail(r.stdout + r.stderr))

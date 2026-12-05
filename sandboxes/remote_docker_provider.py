@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import ClassVar, Optional, Union
 
-from .docker_provider import DockerProvider
+from .docker_provider import CP_MISSING_RE, DockerProvider
 from .errors import ImageBuildError, SandboxOpenError
 from .models import SandboxProviderConfig
 from .registry import PROVIDERS, load_class
@@ -119,13 +119,35 @@ class RemoteDockerProvider(DockerProvider):
                 self._uploaded.add(key)
         return key
 
-    def _fetch(self, source: str, local_path: Union[str, Path]) -> None:
+    def _fetch(self, source: str, local_path: Union[str, Path], *, timeout: float = 300.0) -> None:
         host = self._start_host()
         stage = f"{_STAGE}/{uuid.uuid4().hex}"
         host.run_command(f"mkdir -p {_STAGE}", timeout=60)
-        self._docker("cp", source, stage, timeout=60)
-        host.get_file(stage, local_path)
-        host.run_command(f"rm -rf {shlex.quote(stage)}", timeout=60)
+        try:
+            r = self._docker("cp", source, stage, timeout=timeout)
+            if r.returncode != 0:
+                raise SandboxOpenError(f"docker-remote cp {source} failed: {(r.stderr or r.stdout)[-1000:]}")
+            host.get_file(stage, local_path)
+        finally:
+            host.run_command(f"rm -rf {shlex.quote(stage)}", timeout=60)
+
+    def export_container_path_tar(self, container: str, remote_path: str, local_tar: Path, *,
+                                  timeout: float = 300.0) -> bool:
+        host = self._start_host()
+        stage = f"{_STAGE}/{uuid.uuid4().hex}.tar"
+        host.run_command(f"mkdir -p {_STAGE}", timeout=60)
+        try:
+            cmd = f"docker cp {shlex.quote(f'{container}:{remote_path}')} - > {shlex.quote(stage)}"
+            r = host.run_command(cmd, timeout=timeout)
+            if r.exit_code == 0:
+                local_tar.parent.mkdir(parents=True, exist_ok=True)
+                host.get_file(stage, local_tar)
+                return True
+            if CP_MISSING_RE.search(r.output or ""):
+                return False
+            raise SandboxOpenError(f"docker-remote cp {container}:{remote_path} failed: {(r.output or '')[-1000:]}")
+        finally:
+            host.run_command(f"rm -f {shlex.quote(stage)}", timeout=60)
 
     def _build_context(self, context_dir, dockerfile: Optional[str], build_timeout: float) -> str:
         """The context's content tag, built in this VM (each VM has its own images, so no host-wide build lock)."""
