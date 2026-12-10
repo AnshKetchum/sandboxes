@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import os
 import posixpath
 import shlex
 import socket
@@ -101,6 +102,19 @@ def _stat_via_remote_host(remote_host: Any, url_path: str, remote_path: str, tim
     return parse_path_stat_header(stat_hdr)
 
 
+def _make_docker_http_conn(timeout: float) -> http.client.HTTPConnection:
+    """Create an HTTPConnection honoring `DOCKER_HOST` (`unix://` or `tcp://`/`http://`), else `/var/run/docker.sock`."""
+    raw_host = os.environ.get("DOCKER_HOST", "").strip()
+    if not raw_host:
+        return UnixSocketHTTPConnection(DOCKER_SOCKET_PATH, timeout=timeout)
+    if raw_host.startswith("unix://"):
+        return UnixSocketHTTPConnection(raw_host[len("unix://") :] or DOCKER_SOCKET_PATH, timeout=timeout)
+    parsed = urllib.parse.urlparse(raw_host)
+    if parsed.scheme in ("tcp", "http") and parsed.hostname:
+        return http.client.HTTPConnection(parsed.hostname, parsed.port or 2375, timeout=timeout)
+    return UnixSocketHTTPConnection(DOCKER_SOCKET_PATH, timeout=timeout)
+
+
 def stat_container_path(
     provider: DockerProvider, container_id: str, remote_path: str, *, timeout: float = 30.0
 ) -> ContainerPathStat:
@@ -112,7 +126,7 @@ def stat_container_path(
     if remote_host is not None:
         return _stat_via_remote_host(remote_host, url_path, remote_path, timeout)
 
-    conn = UnixSocketHTTPConnection(DOCKER_SOCKET_PATH, timeout=timeout)
+    conn = _make_docker_http_conn(timeout)
     try:
         conn.request("HEAD", url_path)
         resp = conn.getresponse()

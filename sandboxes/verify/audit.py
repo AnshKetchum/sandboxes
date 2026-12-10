@@ -14,10 +14,17 @@ from .netmon import (
     NetworkAuditResult,
     NetworkMonitor,
     audit_network_events,
-    get_container_ips,
+    get_container_all_ips,
 )
 from .spec import DeliverableManifest, IntegrityReport, VerificationSpec
 from .supervisor.protocol import SUPERVISOR_AUDIT_PATH, VERIFIER_VIOLATIONS_FILENAME
+
+
+def resolve_allowed_sidecars(spec: VerificationSpec) -> set[str]:
+    """Honor explicit `network_policy.allowed_sidecars` (including `[]`), else fall back to `spec.sidecars`."""
+    if "allowed_sidecars" in spec.network_policy.model_fields_set:
+        return set(spec.network_policy.allowed_sidecars)
+    return set(spec.sidecars)
 
 
 @dataclass(frozen=True)
@@ -38,7 +45,7 @@ def collect_sidecar_ips(
         ps = provider._docker(*sidecar_compose_cmd, "ps", "-q", sname, timeout=20)
         for cid in ps.stdout.split():
             if cid.strip():
-                out.setdefault(sname, set()).update(get_container_ips(provider, cid.strip()).values())
+                out.setdefault(sname, set()).update(get_container_all_ips(provider, cid.strip()))
     return out
 
 
@@ -58,6 +65,7 @@ def audit_supervisor_log(
 
     errors: list[str] = []
     attest_count = 0
+    has_started = False
     for lineno, line in enumerate(res.stdout.splitlines(), start=1):
         if not line.strip():
             continue
@@ -70,6 +78,8 @@ def audit_supervisor_log(
             errors.append(f"non-object supervisor audit entry at line {lineno}")
             continue
         ev = row.get("event")
+        if ev == "started":
+            has_started = True
         if ev in ("auth_denied", "perm_denied"):
             errors.append(f"supervisor {ev} on {row.get('path')}: {row.get('reason')}")
         for err in row.get("tamper_errors") or []:
@@ -81,6 +91,10 @@ def audit_supervisor_log(
             errors.append("supervisor audit log recorded manifest_sha256 mismatch")
         if ev == "ok" and row.get("path") == "/v1/attest":
             attest_count += 1
+    if not has_started:
+        errors.append("supervisor audit log missing 'started' event")
+    if attest_count < 2:
+        errors.append(f"supervisor audit log recorded only {attest_count} attestations (expected >= 2)")
     return SupervisorLogAudit(errors=tuple(errors), attestation_count=attest_count)
 
 
@@ -113,12 +127,12 @@ def audit_verify_network(
     if netmon is None or not solver_container or not verifier_container:
         return NetworkAuditResult(violations=(), sidecar_traffic=())
     events = netmon.stop()
-    solver_ips = frozenset(get_container_ips(provider, solver_container).values())
-    verifier_ips = frozenset(get_container_ips(provider, verifier_container).values())
+    solver_ips = frozenset(get_container_all_ips(provider, solver_container))
+    verifier_ips = frozenset(get_container_all_ips(provider, verifier_container))
     sidecar_ip_map = collect_sidecar_ips(provider, sidecar_compose_cmd, sidecar_names)
 
-    # Strictly honor declared sidecars: only explicitly listed sidecars are permitted.
-    allowed_names = set(spec.network_policy.allowed_sidecars or spec.sidecars)
+    # Strictly honor declared sidecars (explicit `allowed_sidecars=[]` blocks all sidecars).
+    allowed_names = resolve_allowed_sidecars(spec)
     allowed_ips: set[str] = set()
     ip_to_name: dict[str, str] = {}
     for sname, ips in sidecar_ip_map.items():

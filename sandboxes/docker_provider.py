@@ -315,6 +315,7 @@ class DockerProvider(SandboxProvider):
         cap_add: Optional[Sequence[str]] = None,
         security_opt: Optional[Sequence[str]] = None,
         user: Optional[str] = None,
+        sanitize_services: bool = False,
     ) -> None:
         """A Harbor multi-container environment, layered as harbor's own docker environment layers it: the
         context's Dockerfile built (content-tagged, as open_from_dockerfile) as `main`, sleeping; then the task's
@@ -335,7 +336,8 @@ class DockerProvider(SandboxProvider):
         project = re.sub(r"[^a-z0-9_-]", "-", f"{prefix}-{uuid.uuid4().hex[:12]}".lower())
         from .labels import standard_labels
         std = standard_labels(run=name_prefix if name_prefix and not os.environ.get("SANDBOX_RUN_ID") else None, extra=labels)
-        services = (yaml.safe_load(task_compose.read_text()) or {}).get("services") or {}
+        raw_doc = yaml.safe_load(task_compose.read_text()) or {}
+        services = raw_doc.get("services") or {}
         infra: dict = {"services": {name: {"labels": dict(std)} for name in {"main", *services}}}
         cfg = self.config
         limits = {"cpus": cfg.cpu, "mem_limit": f"{cfg.memory_mb}m" if cfg.memory_mb else None, "pids_limit": cfg.pids_limit}
@@ -356,8 +358,17 @@ class DockerProvider(SandboxProvider):
         infra_path.write_text(json.dumps(infra))
         # The task's relative paths (a service's build context, mounted files) resolve from environment/, as in Harbor.
         host_context = self._host_path(context_dir)
+        compose_file_arg = f"{host_context}/{_COMPOSE_FILE}"
+        if sanitize_services:
+            from .verify.compose import sanitize_task_compose_doc
+            sanitized_path = Path(files_dir) / "sanitized_task_compose.yaml"
+            sanitized_path.write_text(
+                yaml.safe_dump(sanitize_task_compose_doc(raw_doc, seal_networks=(network == "none")), sort_keys=False),
+                encoding="utf-8",
+            )
+            compose_file_arg = self._host_path(sanitized_path)
         self._compose = ["compose", "-p", project, "--project-directory", host_context, "-f", self._host_path(base_path),
-                         "-f", f"{host_context}/{_COMPOSE_FILE}", "-f", self._host_path(infra_path)]
+                         "-f", compose_file_arg, "-f", self._host_path(infra_path)]
         self._compose_dir = files_dir
         try:
             up = self._docker(*self._compose, "up", "-d", "--wait", "--wait-timeout", str(_COMPOSE_WAIT_S),

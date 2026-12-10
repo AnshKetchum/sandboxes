@@ -9,6 +9,7 @@ Orchestrates the entire verification phase identically for ALL pipelines:
 
 from __future__ import annotations
 
+import os
 import secrets
 import shutil
 import subprocess
@@ -137,12 +138,15 @@ class VerificationStack:
 
     def _start_solver_container(self) -> str:
         solver_name = f"gh-vsolver-{self.run_hex}"
+        # Track name BEFORE `docker run` so a timeout or mid-start error still reaps the container.
+        self.solver_container = solver_name
+        merged_labels = {"sandboxes.managed": "true", "gh.trial_id": self.config.trial_id, **self.config.labels}
         args = [
             "run", "-d", "--name", solver_name, "--network", self.verify_net_name, "--network-alias", "solver",
-            "--user", "0:0", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit", "256",
+            "--user", "0:0", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit", "512",
             *(f"--cap-add={cap}" for cap in SUPERVISOR_CAPS),
         ]
-        for k, v in self.config.labels.items():
+        for k, v in merged_labels.items():
             args += ["--label", f"{k}={v}"]
         if self.config.cpus:
             args += ["--cpus", str(self.config.cpus)]
@@ -152,7 +156,6 @@ class VerificationStack:
         res = self.provider._docker(*args, timeout=90)
         if res.returncode != 0:
             raise SandboxOpenError(f"failed starting verification solver: {res.stderr[-1000:]}")
-        self.solver_container = solver_name
 
         if self.has_service_net:
             conn = self.provider._docker("network", "connect", "--alias", "solver", self.service_net_name, solver_name, timeout=30)
@@ -171,9 +174,11 @@ class VerificationStack:
 
     def _start_verifier_container(self) -> str:
         verifier_name = f"gh-verifier-{self.run_hex}"
+        self.verifier_container = verifier_name
+        merged_labels = {"sandboxes.managed": "true", "gh.trial_id": self.config.trial_id, **self.config.labels}
         args = [
             "run", "-d", "--name", verifier_name, "--network", self.verify_net_name, "--network-alias", "verifier",
-            "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit", "256",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit", "512",
             "-e", f"GH_VERIFY_URL=http://solver:{self.config.spec.supervisor_port}",
             "-e", f"GH_VERIFY_TRIAL_ID={self.config.trial_id}",
             "-e", f"GH_VERIFY_HMAC_KEY={self.hmac_key.hex()}",
@@ -181,13 +186,12 @@ class VerificationStack:
             "-e", f"GH_VERIFY_MANIFEST_SHA256={self.config.manifest.manifest_sha256}",
             "-e", f"GH_VERIFY_MANIFEST_PATH={VERIFIER_MANIFEST_PATH}",
         ]
-        for k, v in self.config.labels.items():
+        for k, v in merged_labels.items():
             args += ["--label", f"{k}={v}"]
         args += [self._resolve_verifier_image(), "sleep", "infinity"]
         res = self.provider._docker(*args, timeout=90)
         if res.returncode != 0:
             raise SandboxOpenError(f"failed starting verifier container: {res.stderr[-1000:]}")
-        self.verifier_container = verifier_name
 
         if self.has_service_net:
             conn = self.provider._docker("network", "connect", "--alias", "verifier", self.service_net_name, verifier_name, timeout=30)
@@ -230,6 +234,10 @@ class VerificationStack:
             if getattr(self.provider, "_host", None) is None:
                 self.netmon = NetworkMonitor(bridges, self.config.verifier_output_dir / "verify_net.jsonl")
                 self.netmon.start()
+            elif os.environ.get("GH_VERIFY_REQUIRE_NETMON") == "1":
+                raise SandboxOpenError(
+                    "GH_VERIFY_REQUIRE_NETMON=1 cannot be satisfied on RemoteDockerProvider without remote netmon"
+                )
             att = self._run_attestation()
             if att.exit_code != 0:
                 raise SandboxOpenError(f"initial Supervisor attestation failed: {att.output[-1000:]}")
@@ -237,6 +245,22 @@ class VerificationStack:
         except Exception:
             self.close()
             raise
+
+    def _reap_verifier_children(self) -> None:
+        """Kill any timed-out verifier child processes (except PID 1) so flock/seq locks cannot deadlock attestation."""
+        if not self.verifier_container:
+            return
+        reap_py = (
+            "import os, signal; me = os.getpid()\n"
+            "for e in os.listdir('/proc'):\n"
+            "  if e.isdigit() and int(e) not in (1, me):\n"
+            "    try: os.kill(int(e), signal.SIGKILL)\n"
+            "    except OSError: pass\n"
+        )
+        try:
+            self.provider._docker("exec", "--user", "0:0", self.verifier_container, "python3", "-c", reap_py, timeout=15)
+        except Exception:
+            pass
 
     def exec_in_verifier(
         self, command: str, *, cwd: str = "/tests", env: Optional[dict[str, str]] = None,
@@ -253,6 +277,7 @@ class VerificationStack:
         try:
             res = self.provider._docker(*args, timeout=timeout)
         except subprocess.TimeoutExpired:
+            self._reap_verifier_children()
             return CommandResult(exit_code=None, output="", timed_out=True)
         return CommandResult(exit_code=res.returncode, output=(res.stdout + res.stderr)[-20000:])
 

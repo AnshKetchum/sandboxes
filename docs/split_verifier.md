@@ -7,7 +7,7 @@
 In-container verification runs `pytest` inside the same container where the solver had write access (and often `root`). Even with a single-container clean room, running verifier code inside the solver image exposes `pytest`, `reward.txt`, stdlib/site-packages, and sidecar state to tampering.
 
 `sandboxes.verify` eliminates this structurally:
-1. **Non-root solver phase (`solver_session.py`):** Solver runs as non-root `solver_user` with `cap_drop=ALL`, `no-new-privileges`, and `--internal` networking.
+1. **Non-root solver phase (`solver_session.py`):** Solver runs as non-root `solver_user` with `--cap-drop=ALL` (plus only `CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID` needed for root setup/user-switch), `no-new-privileges`, and `--internal` networking.
 2. **Host-side fixed-file extraction (`extractor.py`):** After stopping the solver container, `ArtifactExtractor` copies out **only** the exact regular files listed in `[[verification.artifacts]]` (rejecting symlinks, ancestor-dir symlinks, directories, globs, FIFOs/devices, `.pyc`/`.pth`, system roots, and oversized files) and writes `deliverable_manifest.json`.
 3. **Teardown:** The solver container and any solver-phase Compose sidecars are destroyed completely.
 4. **Fresh verification stack (`stack.py`, `compose.py`, `netmon.py`):**
@@ -16,11 +16,11 @@ In-container verification runs `pytest` inside the same container where the solv
    - Runs the Supervisor (`supervisor/server.py`) with `PR_SET_DUMPABLE=0` and an unlinked ephemeral HMAC-SHA256 v1 key.
    - Attaches host `tcpdump` (`netmon.py`) to the verification bridge.
 5. **Separate verifier container (`Dockerfile.verifier_base`):**
-   - Runs `gh-verifier-base:latest` with `/tests` mounted `:ro`, `/logs/verifier` mounted `:rw`, and zero open ports.
+   - Runs `gh-verifier-base:latest` with `/tests` copied into the isolated verifier container (`chmod a+rX`), `/logs/verifier` writable for pytest/CTRF/reward output, `--cap-drop=ALL`, and zero open ports.
    - Tests communicate exclusively over signed HTTP RPC (`client.py:VerifierClient`) to `http://solver:8787`.
 6. **Per-call worker isolation (`supervisor/executor.py`, `workers/py_worker.py`, `workers/ts_worker.mjs`):**
-   - Executes solver commands/invocations as `UID 65533` under `env -i`, `python3 -I`, `RLIMIT_CORE=0`, `RLIMIT_NPROC`.
-   - Verifies pre/post SHA-256 of every deliverable, kills stray UID 65533 processes, and sweeps UID 65533 entries from `/tmp` (excluding `/tmp/gh_work`), `/var/tmp`, and `/dev/shm` between calls.
+   - Executes solver commands/invocations as `UID 65533` under `env -i`, `python3 -I`, `RLIMIT_CORE=0`, `RLIMIT_NPROC`, inside root-owned `req_dir`/`meta/` (`0711`) with `O_NOFOLLOW` bounded captures and inherited pipe-FD `invoke_result`.
+   - Verifies pre- and post-call SHA-256 of Supervisor code and every deliverable, atomically kills stray UID 65533 processes (`kill(-1, SIGKILL)`), and sweeps UID 65533 entries from `/tmp` (excluding `/tmp/gh_work`), `/var/tmp`, `/dev/shm`, `/run/lock`, `/var/lock`, `/dev/mqueue`, discovered `0o002` directories, and SysV IPC segments between calls.
    - `py_worker.py` and `ts_worker.mjs` snapshot stdlib functions before importing solver code and serialize only exact primitives/containers (`type(obj) is ...` / `util.types.isProxy`), assigning opaque handles `"h_1"`, `"h_2"`, ... to objects.
 7. **Fail-closed audit (`audit.py`):** Any manifest, HMAC, attestation, or `netmon` packet violation forces `reward.txt = 0.0`.
 

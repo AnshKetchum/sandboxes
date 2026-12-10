@@ -20,6 +20,7 @@ from typing import Optional
 from ..docker_provider import DockerProvider
 from ..errors import SandboxOpenError
 from ..models import CommandResult, SandboxProviderConfig
+from .audit import resolve_allowed_sidecars
 from .compose import create_sealed_network
 from .extractor import ArtifactExtractor
 from .netmon import (
@@ -27,6 +28,7 @@ from .netmon import (
     NetworkMonitor,
     audit_network_events,
     get_bridge_interface_for_network,
+    get_container_all_ips,
     get_container_ips,
 )
 from .spec import DeliverableManifest, VerificationSpec
@@ -96,7 +98,8 @@ class SealedSolverSession:
             if self.uses_compose:
                 provider.open_from_compose(
                     self.env_dir, workdir=self.workdir, network="none", name_prefix=self.name_prefix,
-                    labels=self.labels, cap_drop=SOLVER_CAPS_DROP, cap_add=SOLVER_CAPS_ADD, security_opt=SOLVER_SECURITY_OPT,
+                    labels=self.labels, cap_drop=SOLVER_CAPS_DROP, cap_add=SOLVER_CAPS_ADD,
+                    security_opt=SOLVER_SECURITY_OPT, sanitize_services=True,
                 )
                 main_nets = get_container_ips(provider, provider.raw_env)
                 bridges = [b for net in main_nets if (b := get_bridge_interface_for_network(provider, net)) is not None]
@@ -156,14 +159,21 @@ class SealedSolverSession:
             raise SandboxOpenError("SealedSolverSession is not open")
 
         solver_cid = provider.raw_env
-        solver_ips = frozenset(get_container_ips(provider, solver_cid).values())
+        solver_ips = frozenset(get_container_all_ips(provider, solver_cid))
+        allowed_names = resolve_allowed_sidecars(self.spec)
         allowed_sidecar_ips: set[str] = set()
-        if provider._compose:
+        if provider._compose and allowed_names:
             ps = provider._docker(*provider._compose, "ps", "-q", timeout=20)
             for cid in ps.stdout.split():
                 cid = cid.strip()
-                if cid and not cid.startswith(solver_cid[:12]) and not solver_cid.startswith(cid[:12]):
-                    allowed_sidecar_ips.update(get_container_ips(provider, cid).values())
+                if not cid or cid.startswith(solver_cid[:12]) or solver_cid.startswith(cid[:12]):
+                    continue
+                svc_res = provider._docker(
+                    "inspect", "-f", '{{index .Config.Labels "com.docker.compose.service"}}', cid, timeout=20
+                )
+                svc_name = svc_res.stdout.strip() if svc_res.returncode == 0 else ""
+                if svc_name in allowed_names:
+                    allowed_sidecar_ips.update(get_container_all_ips(provider, cid))
 
         extractor = ArtifactExtractor()
         violations: tuple[str, ...] = ()

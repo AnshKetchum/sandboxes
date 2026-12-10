@@ -189,14 +189,10 @@ class DockerHarborEnvironment(BaseEnvironment):
         Path(target_dir).mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(self.require().get_file, source_dir.rstrip("/") + "/.", target_dir)
 
-    def get_command(self, command: str, env: Optional[dict[str, str]], user) -> str:
-        """`command` with the environment's and the call's variables exported, run as `user` when that is not root."""
-        user = self._resolve_user(user)
+    def get_command(self, command: str, env: Optional[dict[str, str]], user=None) -> str:
+        """`command` with the environment's and the call's variables exported (user switching happens via `docker exec --user`)."""
         exports = "".join(f"export {key}={shlex.quote(str(value))}; " for key, value in (self._merge_env(env) or {}).items())
-        full = exports + command
-        if user is not None and str(user) not in ("root", "0"):
-            full = f"su {shlex.quote(str(user))} -s /bin/bash -c {shlex.quote(full)}"
-        return full
+        return exports + command
 
     async def exec(self, command: str, cwd: Optional[str] = None, env: Optional[dict[str, str]] = None,
                    timeout_sec: Optional[int] = None, user=None) -> ExecResult:
@@ -209,8 +205,8 @@ class DockerHarborEnvironment(BaseEnvironment):
         full = self.get_command(command, env, user)
         workdir = effective_exec_cwd(cwd, self.task_env_config.workdir, self.get_workdir())
         run_kwargs: dict = dict(timeout=timeout_sec if timeout_sec is not None else EXEC_TIMEOUT_S, cwd=workdir)
-        if resolved_user is not None and str(resolved_user) in ("root", "0"):
-            run_kwargs["user"] = "root"
+        if resolved_user is not None:
+            run_kwargs["user"] = "root" if str(resolved_user) in ("root", "0") else str(resolved_user)
         result = await asyncio.to_thread(self.require().run_command, full, **run_kwargs)
         return ExecResult(stdout=result.output, stderr="", return_code=124 if result.timed_out else (result.exit_code or 0))
 

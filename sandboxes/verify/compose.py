@@ -30,6 +30,31 @@ VERIFIER_BASE_DOCKERFILE = VERIFY_PKG_DIR / "Dockerfile.verifier_base"
 
 SUPERVISOR_CAPS: tuple[str, ...] = ("SETUID", "SETGID", "KILL", "CHOWN", "DAC_OVERRIDE", "FOWNER")
 HASHED_SUFFIXES: frozenset[str] = frozenset({".py", ".mjs"})
+VERIFIER_BASE_HASH_LABEL = "gh.verifier_base.sha256"
+VERIFIER_BASE_INPUTS: tuple[str, ...] = (
+    "sandboxes/verify/Dockerfile.verifier_base",
+    "sandboxes/clean_room.py",
+    "sandboxes/verify/supervisor/__init__.py",
+    "sandboxes/verify/supervisor/protocol.py",
+    "sandboxes/verify/spec.py",
+    "sandboxes/verify/values.py",
+    "sandboxes/verify/rpc.py",
+    "sandboxes/verify/signing.py",
+    "sandboxes/verify/client.py",
+)
+DANGEROUS_SIDECAR_KEYS: tuple[str, ...] = (
+    "container_name",
+    "ports",
+    "network_mode",
+    "privileged",
+    "cap_add",
+    "devices",
+    "pid",
+    "ipc",
+    "uts",
+    "userns_mode",
+    "extra_hosts",
+)
 
 
 @dataclass(frozen=True)
@@ -62,24 +87,58 @@ def compute_local_supervisor_sha256(src_dir: Path = SUPERVISOR_SRC_DIR) -> str:
     return sha256_bytes(json.dumps(entries, separators=(",", ":")).encode("utf-8"))
 
 
+def compute_verifier_base_sha256(repo_root: Path = SANDBOXES_REPO_ROOT) -> str:
+    """Content hash of `Dockerfile.verifier_base` + every baked `sandboxes/verify` client module."""
+    entries: list[tuple[str, str]] = []
+    for rel in VERIFIER_BASE_INPUTS:
+        path = repo_root / rel
+        if path.is_file():
+            entries.append((rel, sha256_bytes(path.read_bytes())))
+    return sha256_bytes(json.dumps(entries, separators=(",", ":")).encode("utf-8"))
+
+
+def _is_safe_sidecar_volume(entry: Any) -> bool:
+    """Allow named volumes and relative `./` binds inside task `environment/`; block host paths and `..`."""
+    if isinstance(entry, str):
+        src = entry.split(":", 1)[0].strip()
+    elif isinstance(entry, dict):
+        if str(entry.get("type") or "").lower() == "tmpfs":
+            return True
+        src = str(entry.get("source") or "").strip()
+    else:
+        return False
+    if not src:
+        return True
+    if src.startswith("/") or src.startswith("~") or ".." in Path(src).parts:
+        return False
+    return True
+
+
 def ensure_verifier_base_image(
     provider: DockerProvider, tag: str = DEFAULT_VERIFIER_IMAGE, *, force_rebuild: bool = False
 ) -> str:
-    """Ensure the shared `gh-verifier-base` image exists on the Docker host.
-
-    Pass `force_rebuild=True` after modifying `sandboxes/verify/` client or schema modules.
-    """
+    """Ensure the shared `gh-verifier-base` image exists and matches current client/Dockerfile sources."""
+    expected_sha = compute_verifier_base_sha256()
     if not force_rebuild and provider._image_exists(tag):
-        return tag
-    res = provider.build_sandbox_image(
-        SANDBOXES_REPO_ROOT,
-        tag=tag,
-        timeout=900.0,
-        network=(provider.config.extra or {}).get("build_network"),
-        dockerfile=str(VERIFIER_BASE_DOCKERFILE),
-    )
-    if not res.ok:
-        raise ImageBuildError(f"failed building {tag}: {res.detail}")
+        if tag != DEFAULT_VERIFIER_IMAGE:
+            return tag
+        insp = provider._docker(
+            "image", "inspect", "-f", f'{{{{index .Config.Labels "{VERIFIER_BASE_HASH_LABEL}"}}}}', tag, timeout=20
+        )
+        if insp.returncode == 0 and insp.stdout.strip() == expected_sha:
+            return tag
+    args = [
+        "build", "-t", tag,
+        "--label", f"{VERIFIER_BASE_HASH_LABEL}={expected_sha}",
+        "-f", provider._host_path(VERIFIER_BASE_DOCKERFILE),
+    ]
+    net = (provider.config.extra or {}).get("build_network")
+    if net:
+        args += ["--network", str(net)]
+    args.append(provider._host_path(SANDBOXES_REPO_ROOT))
+    res = provider._docker(*args, timeout=900.0)
+    if res.returncode != 0:
+        raise ImageBuildError(f"failed building {tag}: {(res.stderr or res.stdout)[-1000:]}")
     return tag
 
 
@@ -192,6 +251,37 @@ def bootstrap_supervisor(
     raise SandboxOpenError(f"Supervisor did not become ready within 20s: {diag.stdout[-500:]}")
 
 
+def sanitize_task_compose_doc(doc: dict[str, Any], *, seal_networks: bool = True) -> dict[str, Any]:
+    """Strip host-escape keys (`ports`, `privileged`, `network_mode`, `cap_add`, host bind mounts) from all services."""
+    out = dict(doc or {})
+    raw_services = out.get("services")
+    if isinstance(raw_services, dict):
+        cleaned_services: dict[str, Any] = {}
+        for sname, raw_cfg in raw_services.items():
+            if not isinstance(raw_cfg, dict):
+                cleaned_services[sname] = raw_cfg
+                continue
+            scfg = dict(raw_cfg)
+            for bad_key in DANGEROUS_SIDECAR_KEYS:
+                scfg.pop(bad_key, None)
+            if isinstance(scfg.get("volumes"), list):
+                safe_vols = [v for v in scfg["volumes"] if _is_safe_sidecar_volume(v)]
+                if safe_vols:
+                    scfg["volumes"] = safe_vols
+                else:
+                    scfg.pop("volumes", None)
+            cleaned_services[sname] = scfg
+        out["services"] = cleaned_services
+    if seal_networks and isinstance(out.get("networks"), dict):
+        sealed_nets: dict[str, Any] = {}
+        for net_name, net_cfg in out["networks"].items():
+            cfg = dict(net_cfg) if isinstance(net_cfg, dict) else {}
+            cfg["internal"] = True
+            sealed_nets[net_name] = cfg
+        out["networks"] = sealed_nets
+    return out
+
+
 def build_sidecars_compose(
     task_compose_path: Path, service_net_name: str, labels: dict[str, str]
 ) -> SidecarComposePlan:
@@ -207,7 +297,14 @@ def build_sidecars_compose(
         if not isinstance(raw_cfg, dict):
             continue
         scfg = dict(raw_cfg)
-        scfg.pop("container_name", None)
+        for bad_key in DANGEROUS_SIDECAR_KEYS:
+            scfg.pop(bad_key, None)
+        if isinstance(scfg.get("volumes"), list):
+            safe_vols = [v for v in scfg["volumes"] if _is_safe_sidecar_volume(v)]
+            if safe_vols:
+                scfg["volumes"] = safe_vols
+            else:
+                scfg.pop("volumes", None)
         deps = scfg.get("depends_on")
         if isinstance(deps, list):
             filtered = [d for d in deps if d != "main"]

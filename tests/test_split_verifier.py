@@ -253,6 +253,89 @@ def test_tmp_sweep_and_netmon_require_fail_closed(monkeypatch, tmp_path: Path):
         mon.start()
 
 
+def test_p0_p1_hardening_registry_nofollow_fifo_ipv6_sidecars_and_audit(tmp_path: Path):
+    import os
+
+    from sandboxes.models import SandboxProviderConfig
+    from sandboxes.registry import PROVIDERS, usable
+    from sandboxes.verify.audit import resolve_allowed_sidecars
+    from sandboxes.verify.compose import build_sidecars_compose, compute_verifier_base_sha256
+    from sandboxes.verify.spec import NetworkPolicySpec
+    from sandboxes.verify.supervisor.executor import SWEEP_TMP_DIRS
+    from sandboxes.verify.supervisor.integrity import hash_and_read_fd_bounded, open_regular_nofollow
+
+    # P0: docker-split registered and usable in registry.PROVIDERS
+    assert "docker-split" in PROVIDERS
+    ok, reason = usable(SandboxProviderConfig(name="docker-split"))
+    assert ok and not reason
+
+    # S1: open_regular_nofollow blocks ancestor symlinks, leaf symlinks, and FIFOs, and streams bounded reads
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET", encoding="utf-8")
+    real_sub = out_dir / "nested"
+    real_sub.mkdir()
+    (real_sub / "ok.txt").write_bytes(b"0123456789")
+    os.symlink(tmp_path, out_dir / "esc_dir")
+    os.symlink(secret, out_dir / "esc_file")
+    os.mkfifo(out_dir / "hang.fifo")
+
+    assert open_regular_nofollow(out_dir, "esc_dir/secret.txt") is None
+    assert open_regular_nofollow(out_dir, "esc_file") is None
+    assert open_regular_nofollow(out_dir, "hang.fifo") is None
+    opened = open_regular_nofollow(out_dir, "nested/ok.txt")
+    assert opened is not None
+    bounded = hash_and_read_fd_bounded(opened[0], limit=4)
+    assert bounded.data == b"0123" and bounded.truncated is True and bounded.size_bytes == 10
+
+    # S3: /run/lock and /dev/mqueue included in sweep targets
+    assert Path("/run/lock") in SWEEP_TMP_DIRS and Path("/dev/mqueue") in SWEEP_TMP_DIRS
+
+    # S4: IPv6 tcpdump parsing + explicit allowed_sidecars=[] does NOT fall back to spec.sidecars
+    ev6 = parse_tcpdump_line("1765331001.500 IP6 fd00::2.41234 > fd00::3.80: tcp 0", "gh-v1")
+    assert ev6 is not None and ev6.src_ip == "fd00::2" and ev6.dst_ip == "fd00::3" and ev6.dst_port == 80
+    assert resolve_allowed_sidecars(VerificationSpec(sidecars=["redis"])) == {"redis"}
+    assert resolve_allowed_sidecars(
+        VerificationSpec(sidecars=["redis"], network_policy=NetworkPolicySpec(allowed_sidecars=[]))
+    ) == set()
+
+    # S5: audit_supervisor_log requires 'started' + >= 2 attestations; build_sidecars_compose strips unsafe keys
+    class EmptyAuditProvider:
+        def _docker(self, *args, timeout=20):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    empty_audit = audit_supervisor_log(
+        EmptyAuditProvider(), "cid-1", expected_server_sha256="a" * 64, expected_manifest_sha256="b" * 64  # type: ignore[arg-type]
+    )
+    assert any("missing 'started'" in e for e in empty_audit.errors)
+    assert any("expected >= 2" in e for e in empty_audit.errors)
+
+    compose_yaml = tmp_path / "docker-compose.yaml"
+    compose_yaml.write_text(
+        "services:\n"
+        "  main:\n    build: .\n"
+        "  redis:\n"
+        "    image: redis:7\n"
+        "    ports:\n      - '6379:6379'\n"
+        "    privileged: true\n"
+        "    network_mode: host\n"
+        "    cap_add:\n      - SYS_ADMIN\n"
+        "    volumes:\n"
+        "      - /var/run/docker.sock:/var/run/docker.sock\n"
+        "      - ../escape:/escape\n"
+        "      - ./redis.conf:/etc/redis.conf:ro\n"
+        "      - redis_data:/data\n",
+        encoding="utf-8",
+    )
+    plan = build_sidecars_compose(compose_yaml, "gh-snet-test", {"gh.test": "1"})
+    rcfg = plan.compose_doc["services"]["redis"]
+    for forbidden in ("ports", "privileged", "network_mode", "cap_add"):
+        assert forbidden not in rcfg
+    assert rcfg["volumes"] == ["./redis.conf:/etc/redis.conf:ro", "redis_data:/data"]
+    assert len(compute_verifier_base_sha256()) == 64
+
+
 # ---------------------------------------------------------------------------
 # Live Docker integration & red-team tests
 # ---------------------------------------------------------------------------

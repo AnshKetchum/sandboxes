@@ -202,7 +202,13 @@ class SupervisorState:
         }
         return DispatchResult(body, chk.server_sha256, chk.manifest_sha256)
 
+    def _require_pre_integrity(self, endpoint: str) -> None:
+        pre = self.check_integrity()
+        if pre.errors:
+            raise PermissionError(f"pre-{endpoint} integrity check failed: {'; '.join(pre.errors)}")
+
     def _handle_exec(self, seq: int, req: ParsedExecRequest) -> DispatchResult:
+        self._require_pre_integrity("exec")
         outcome = self.executor.run_exec(seq, req)
         out = bounded_bytes(outcome.process.stdout, MAX_STDOUT_BYTES)
         err = bounded_bytes(outcome.process.stderr, MAX_STDERR_BYTES)
@@ -226,6 +232,7 @@ class SupervisorState:
     def _handle_start_service(self, seq: int, req: ParsedStartServiceRequest) -> DispatchResult:
         if req.port == self.supervisor_port:
             raise PermissionError("service port cannot collide with supervisor port")
+        self._require_pre_integrity("start_service")
         res = self.executor.start_service(seq, req)
         chk = self.check_integrity()
         body = {
@@ -237,6 +244,7 @@ class SupervisorState:
         return DispatchResult(body, chk.server_sha256, chk.manifest_sha256)
 
     def _handle_stop_service(self, req: ParsedStopServiceRequest) -> DispatchResult:
+        self._require_pre_integrity("stop_service")
         res = self.executor.stop_service(req.service_id)
         chk = self.check_integrity()
         body = {
@@ -248,6 +256,7 @@ class SupervisorState:
         return DispatchResult(body, chk.server_sha256, chk.manifest_sha256)
 
     def _handle_invoke(self, seq: int, req: ParsedInvokeRequest) -> DispatchResult:
+        self._require_pre_integrity("invoke")
         res = self.executor.run_invoke(seq, req)
         out = bounded_bytes(res.process.stdout, MAX_STDOUT_BYTES)
         err = bounded_bytes(res.process.stderr, MAX_STDERR_BYTES)

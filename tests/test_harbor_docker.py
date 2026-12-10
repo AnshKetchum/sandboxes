@@ -37,8 +37,8 @@ class FakeProvider:
     def raw_env(self):
         return "t__1-main"
 
-    def run_command(self, command, timeout=300.0, cwd=None):
-        self.calls.append(("run", command, cwd))
+    def run_command(self, command, timeout=300.0, cwd=None, user=None):
+        self.calls.append(("run", command, cwd, user))
         return CommandResult(exit_code=0, output="ok\n", timed_out=False)
 
     def close(self):
@@ -89,13 +89,15 @@ def test_a_command_runs_as_the_given_user_with_its_variables(tmp_path, monkeypat
     env = make_env(tmp_path, monkeypatch, compose=True)
     asyncio.run(env.start(force_build=False))
     result = asyncio.run(env.exec("echo $GREETING", env={"GREETING": "hi there"}, user="agent"))
-    _, command, cwd = env.provider.calls[-1]
+    _, command, cwd, user = env.provider.calls[-1]
     inner = env.get_command("echo $GREETING", {"GREETING": "hi there"}, None)
     assert inner == "export GREETING='hi there'; echo $GREETING"
-    assert command == f"su agent -s /bin/bash -c {shlex.quote(inner)}"
+    assert command == inner and user == "agent"
     assert cwd == "/workspace" and result.return_code == 0 and result.stdout == "ok\n"
     asyncio.run(env.exec("id"))
-    assert env.provider.calls[-1][1] == "id"
+    assert env.provider.calls[-1][1] == "id" and env.provider.calls[-1][3] is None
+    asyncio.run(env.exec("id", user="0"))
+    assert env.provider.calls[-1][3] == "root"
 
 
 @pytest.mark.parametrize("compose", [True, False])

@@ -48,6 +48,8 @@ DEFAULT_CAPABILITIES = {
     "blaxel": {"dind": False, "image_ref": True, "requires_prebuilt_image": False, "persistent_disk_gb": 0,
                "note": "root fs is RAM-backed (50% of memory); docker only fits in a small loop file"},
     "docker": {"dind": False, "image_ref": True, "requires_prebuilt_image": False, "persistent_disk_gb": 0, "local": True},
+    "docker-split": {"dind": False, "image_ref": True, "requires_prebuilt_image": False, "persistent_disk_gb": 0, "local": True,
+                     "note": "Split-container verification runtime on local docker (SealedSolverSession + VerificationStack)"},
     "docker-remote": {"dind": False, "image_ref": True, "requires_prebuilt_image": False, "persistent_disk_gb": 0,
                       "note": "DockerProvider with its docker host in one VM per sandbox (Modal runtime=vm by default): compose stacks on a cloud provider"},
     "fly": {"create_rate_per_s": 1, "create_burst": 3, "dind": True, "image_ref": True, "requires_prebuilt_image": False, "builds_dockerfile": True, "persistent_disk_gb": 8, "note": "Firecracker microVM, real disk (8 GB rootfs by default)"},
@@ -75,6 +77,7 @@ def _gke_credentials() -> bool:
 
 PROVIDERS: dict[str, ProviderInfo] = {
     "docker": ProviderInfo("docker", (), None, "sandboxes.docker_provider:DockerProvider", DEFAULT_CAPABILITIES["docker"]),
+    "docker-split": ProviderInfo("docker-split", (), None, "sandboxes.docker_provider:DockerProvider", DEFAULT_CAPABILITIES["docker-split"]),
     "docker-remote": ProviderInfo("docker-remote", (), None, "sandboxes.remote_docker_provider:RemoteDockerProvider",
                                   DEFAULT_CAPABILITIES["docker-remote"], available=_modal_credentials),
     "daytona": ProviderInfo("daytona", ("DAYTONA_API_KEY",), "sandboxes.backends.daytona_raw:DaytonaRaw",

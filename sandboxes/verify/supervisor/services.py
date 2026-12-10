@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 if __package__:
-    from .integrity import kill_stray_worker_procs
+    from .integrity import kill_stray_worker_procs, open_regular_nofollow, read_fd_bounded
     from .protocol import MAX_STDOUT_BYTES
 else:
-    from integrity import kill_stray_worker_procs
+    from integrity import kill_stray_worker_procs, open_regular_nofollow, read_fd_bounded
     from protocol import MAX_STDOUT_BYTES
 
 
@@ -36,12 +36,16 @@ class ManagedService:
         return self.proc.pid
 
     @property
+    def logs_dir(self) -> Path:
+        return self.req_dir / "meta" / "logs"
+
+    @property
     def stdout_path(self) -> Path:
-        return self.req_dir / "service_stdout.log"
+        return self.logs_dir / "service_stdout.log"
 
     @property
     def stderr_path(self) -> Path:
-        return self.req_dir / "service_stderr.log"
+        return self.logs_dir / "service_stderr.log"
 
 
 @dataclass(frozen=True)
@@ -63,8 +67,12 @@ class ServiceStopResult:
     stderr: bytes
 
 
-def _read_bounded(path: Path, limit: int = MAX_STDOUT_BYTES) -> bytes:
-    return path.read_bytes()[:limit] if path.is_file() else b""
+def _read_bounded(base_dir: Path, filename: str, limit: int = MAX_STDOUT_BYTES) -> bytes:
+    opened = open_regular_nofollow(base_dir, filename)
+    if opened is None:
+        return b""
+    fd, _ = opened
+    return read_fd_bounded(fd, limit)
 
 
 class ServiceManager:
@@ -91,7 +99,27 @@ class ServiceManager:
         ready_timeout_sec: float,
     ) -> ServiceStartResult:
         svc_id = f"svc_{seq}_{uuid.uuid4().hex[:8]}"
-        with (req_dir / "service_stdout.log").open("wb") as out_f, (req_dir / "service_stderr.log").open("wb") as err_f:
+        logs_dir = req_dir / "meta" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        if os.geteuid() == 0:
+            os.chown(logs_dir, 0, 0)
+        os.chmod(logs_dir, 0o700)
+        out_path = logs_dir / "service_stdout.log"
+        err_path = logs_dir / "service_stderr.log"
+        out_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            err_fd = os.open(str(err_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        except BaseException:
+            os.close(out_fd)
+            raise
+        out_f = os.fdopen(out_fd, "wb")
+        try:
+            err_f = os.fdopen(err_fd, "wb")
+        except BaseException:
+            out_f.close()
+            os.close(err_fd)
+            raise
+        with out_f, err_f:
             proc = subprocess.Popen(
                 list(argv),
                 stdin=subprocess.DEVNULL,
@@ -111,8 +139,8 @@ class ServiceManager:
             pid=proc.pid,
             port=port,
             ready=ready,
-            stdout=_read_bounded(svc.stdout_path),
-            stderr=_read_bounded(svc.stderr_path),
+            stdout=_read_bounded(svc.logs_dir, "service_stdout.log"),
+            stderr=_read_bounded(svc.logs_dir, "service_stderr.log"),
         )
 
     def _wait_ready(
@@ -153,8 +181,8 @@ class ServiceManager:
         except Exception:
             pass
         kill_stray_worker_procs(self.worker_uid, self.protected_pgids())
-        out_b = _read_bounded(svc.stdout_path)
-        err_b = _read_bounded(svc.stderr_path)
+        out_b = _read_bounded(svc.logs_dir, "service_stdout.log")
+        err_b = _read_bounded(svc.logs_dir, "service_stderr.log")
         exit_code = int(svc.proc.returncode) if svc.proc.returncode is not None else None
         shutil.rmtree(svc.req_dir, ignore_errors=True)
         return ServiceStopResult(service_id=service_id, stopped=True, exit_code=exit_code, stdout=out_b, stderr=err_b)

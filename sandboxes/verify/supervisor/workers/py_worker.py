@@ -13,6 +13,7 @@ import base64
 import importlib
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ _B64DECODE = base64.b64decode
 _JSON_DUMPS = json.dumps
 _DICT_ITEMS = dict.items
 _DICT_KEYS = dict.keys
+_OS_FDOPEN = os.fdopen
 
 
 class HandleTable:
@@ -104,7 +106,8 @@ def main() -> int:
     spec = json.loads(sys.stdin.read())
     workdir = str(spec["workdir"])
     steps = list(spec["steps"])
-    result_file = Path(str(spec["result_file"]))
+    result_fd = spec.get("result_fd")
+    result_file = Path(str(spec["result_file"])) if spec.get("result_file") else None
 
     if workdir not in sys.path:
         sys.path.append(workdir)
@@ -142,7 +145,13 @@ def main() -> int:
                 "error": {"kind": "exception", "exc_type": _TYPE(exc).__name__, "message": str(exc)[:2000]},
             })
 
-    result_file.write_text(_JSON_DUMPS({"ok": all_ok, "results": results}), encoding="utf-8")
+    encoded = _JSON_DUMPS({"ok": all_ok, "results": results}).encode("utf-8")
+    if isinstance(result_fd, int):
+        with _OS_FDOPEN(result_fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+    elif result_file is not None:
+        result_file.write_bytes(encoded)
     return 0
 
 

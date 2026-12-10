@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import util from "node:util";
 
 const JSON_STRINGIFY = JSON.stringify;
+const FS_WRITE_FILE_SYNC = fs.writeFileSync;
 const OBJ_GET_PROTO = Object.getPrototypeOf;
 const OBJ_PROTO = Object.prototype;
 const OBJ_OWN_KEYS = Object.keys;
@@ -114,7 +115,8 @@ async function main() {
   const spec = JSON.parse(fs.readFileSync(0, "utf8"));
   const workdir = String(spec.workdir);
   const steps = Array.isArray(spec.steps) ? spec.steps : [];
-  const resultFile = String(spec.result_file);
+  const resultFd = typeof spec.result_fd === "number" ? spec.result_fd : null;
+  const resultFile = spec.result_file ? String(spec.result_file) : null;
 
   const handles = new HandleTable();
   const results = [];
@@ -162,7 +164,12 @@ async function main() {
     }
   }
 
-  fs.writeFileSync(resultFile, JSON_STRINGIFY({ ok: allOk, results }), "utf8");
+  const payload = JSON_STRINGIFY({ ok: allOk, results });
+  if (resultFd !== null) {
+    FS_WRITE_FILE_SYNC(resultFd, payload, "utf8");
+  } else if (resultFile !== null) {
+    FS_WRITE_FILE_SYNC(resultFile, payload, "utf8");
+  }
 }
 
 main().catch((err) => {

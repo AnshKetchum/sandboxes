@@ -23,8 +23,13 @@ TCPDUMP_IP_RE = re.compile(
     r"(?P<src>\d+\.\d+\.\d+\.\d+)(?:\.(?P<sport>\d+))?\s+>\s+"
     r"(?P<dst>\d+\.\d+\.\d+\.\d+)(?:\.(?P<dport>\d+))?:\s+(?P<rest>.*)$"
 )
+TCPDUMP_IP6_RE = re.compile(
+    r"^(?P<ts>\d+(?:\.\d+)?)\s+IP6\s+"
+    r"(?P<src>[0-9a-fA-F:]+)(?:\.(?P<sport>\d+))?\s+>\s+"
+    r"(?P<dst>[0-9a-fA-F:]+)(?:\.(?P<dport>\d+))?:\s+(?P<rest>.*)$"
+)
 
-BPF_FILTER = "ip and ((tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn) or udp or icmp)"
+BPF_FILTER = "(ip and ((tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn) or udp or icmp)) or (ip6 and (tcp or udp or icmp6))"
 
 PacketProto = Literal["tcp_syn", "udp", "icmp"]
 AuditPhase = Literal["solver", "verify"]
@@ -32,7 +37,7 @@ AuditPhase = Literal["solver", "verify"]
 
 @dataclass(frozen=True)
 class NetworkEvent:
-    """One captured IPv4 connection initiation, UDP packet, or ICMP packet."""
+    """One captured IPv4/IPv6 connection initiation, UDP packet, or ICMP packet."""
 
     ts: float
     bridge: str
@@ -50,7 +55,8 @@ class NetworkEvent:
 
 
 def parse_tcpdump_line(line: str, bridge: str) -> Optional[NetworkEvent]:
-    match = TCPDUMP_IP_RE.match(line.strip())
+    stripped = line.strip()
+    match = TCPDUMP_IP_RE.match(stripped) or TCPDUMP_IP6_RE.match(stripped)
     if not match:
         return None
     rest = match.group("rest")
@@ -100,6 +106,28 @@ def get_container_ips(provider: DockerProvider, container_id: str) -> dict[str, 
         }
     except ValueError:
         return {}
+
+
+def get_container_all_ips(provider: DockerProvider, container_id: str) -> set[str]:
+    """Return all IPv4 and IPv6 addresses assigned to `container_id` across attached networks."""
+    res = provider._docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", container_id, timeout=20)
+    if res.returncode != 0:
+        return set()
+    try:
+        raw = json.loads(res.stdout)
+        if not isinstance(raw, dict):
+            return set()
+        ips: set[str] = set()
+        for cfg in raw.values():
+            if not isinstance(cfg, dict):
+                continue
+            for key in ("IPAddress", "GlobalIPv6Address"):
+                val = str(cfg.get(key) or "").strip()
+                if val:
+                    ips.add(val)
+        return ips
+    except ValueError:
+        return set()
 
 
 def is_multicast_or_broadcast(ip_str: str) -> bool:
@@ -154,8 +182,11 @@ class NetworkMonitor:
 
         if self._procs:
             time.sleep(0.15)
-            # Only mark available if at least one tcpdump process stayed alive (e.g. CAP_NET_RAW present).
-            self.available = any(proc.poll() is None for proc in self._procs)
+            # Every requested bridge must have a live tcpdump process; a dead capture on
+            # one bridge (e.g. service_net) must NOT masquerade as healthy coverage.
+            self.available = len(self._procs) == len(self.bridges) and all(
+                proc.poll() is None for proc in self._procs
+            )
         if self.require_netmon and not self.available:
             self.stop()
             raise RuntimeError("host tcpdump netmon is required (GH_VERIFY_REQUIRE_NETMON=1) but failed to capture")
