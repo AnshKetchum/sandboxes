@@ -163,11 +163,11 @@ class RemoteDockerProvider(DockerProvider):
     # -- lifecycle -------------------------------------------------------------
 
     def open(self, image: str, *, workdir: str = "/", network: str = "bridge", volumes: Optional[dict] = None,
-             name_prefix: Optional[str] = None, labels: Optional[dict] = None) -> None:
+             name_prefix: Optional[str] = None, labels: Optional[dict] = None, **kwargs) -> None:
         if volumes:
             raise SandboxOpenError("docker-remote: bind mounts of this machine's paths cannot reach the VM")
         try:
-            super().open(image, workdir=workdir, network=network, name_prefix=name_prefix, labels=labels)
+            super().open(image, workdir=workdir, network=network, name_prefix=name_prefix, labels=labels, **kwargs)
         except Exception:
             self._close_host()
             raise

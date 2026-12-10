@@ -173,6 +173,10 @@ class DockerProvider(SandboxProvider):
         volumes: Optional[dict[str, str]] = None,
         name_prefix: Optional[str] = None,
         labels: Optional[dict[str, str]] = None,
+        cap_drop: Optional[Sequence[str]] = None,
+        cap_add: Optional[Sequence[str]] = None,
+        security_opt: Optional[Sequence[str]] = None,
+        user: Optional[str] = None,
     ) -> None:
         """`image` is an already-built (or pre-pulled) image tag. Starts a
         long-lived `sleep infinity` container from it, retrying up to 3x on
@@ -207,6 +211,14 @@ class DockerProvider(SandboxProvider):
             args += ["--memory", f"{cfg.memory_mb}m"]
         if cfg.pids_limit:
             args += ["--pids-limit", str(cfg.pids_limit)]
+        for cap in cap_drop or ():
+            args += ["--cap-drop", str(cap)]
+        for cap in cap_add or ():
+            args += ["--cap-add", str(cap)]
+        for opt in security_opt or ():
+            args += ["--security-opt", str(opt)]
+        if user is not None:
+            args += ["--user", str(user)]
         for host_path, spec in (volumes or {}).items():
             container_path, _, mode = spec.partition(":")
             mode = mode or "rw"
@@ -247,13 +259,27 @@ class DockerProvider(SandboxProvider):
         name_prefix: Optional[str] = None,
         labels: Optional[dict[str, str]] = None,
         build_timeout: float = 1800.0,
+        cap_drop: Optional[Sequence[str]] = None,
+        cap_add: Optional[Sequence[str]] = None,
+        security_opt: Optional[Sequence[str]] = None,
+        user: Optional[str] = None,
     ) -> None:
         """`docker build` the context under its content tag unless that tag
         already exists locally (an unchanged context reopens instantly),
         then `open()` it. Not built through `open()`'s retry: an image-gone
         race after the existence check is `open()`'s own retry case."""
         tag = self._build_context(context_dir, dockerfile, build_timeout)
-        self.open(tag, workdir=workdir, network=network, name_prefix=name_prefix, labels=labels)
+        self.open(
+            tag,
+            workdir=workdir,
+            network=network,
+            name_prefix=name_prefix,
+            labels=labels,
+            cap_drop=cap_drop,
+            cap_add=cap_add,
+            security_opt=security_opt,
+            user=user,
+        )
 
     def _build_context(self, context_dir, dockerfile: Optional[str], build_timeout: float) -> str:
         """The context's content tag, built unless it already exists locally. Builders of one tag on this host take turns
@@ -285,6 +311,10 @@ class DockerProvider(SandboxProvider):
         name_prefix: Optional[str] = None,
         labels: Optional[dict[str, str]] = None,
         build_timeout: float = 1800.0,
+        cap_drop: Optional[Sequence[str]] = None,
+        cap_add: Optional[Sequence[str]] = None,
+        security_opt: Optional[Sequence[str]] = None,
+        user: Optional[str] = None,
     ) -> None:
         """A Harbor multi-container environment, layered as harbor's own docker environment layers it: the
         context's Dockerfile built (content-tagged, as open_from_dockerfile) as `main`, sleeping; then the task's
@@ -310,6 +340,14 @@ class DockerProvider(SandboxProvider):
         cfg = self.config
         limits = {"cpus": cfg.cpu, "mem_limit": f"{cfg.memory_mb}m" if cfg.memory_mb else None, "pids_limit": cfg.pids_limit}
         infra["services"]["main"].update({key: value for key, value in limits.items() if value})
+        if cap_drop:
+            infra["services"]["main"]["cap_drop"] = list(cap_drop)
+        if cap_add:
+            infra["services"]["main"]["cap_add"] = list(cap_add)
+        if security_opt:
+            infra["services"]["main"]["security_opt"] = list(security_opt)
+        if user is not None:
+            infra["services"]["main"]["user"] = str(user)
         if network == "none":
             infra["networks"] = {"default": {"internal": True}}
         files_dir = tempfile.mkdtemp(prefix=f"{project}-compose-")

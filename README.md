@@ -42,6 +42,17 @@ an `llm_providers:` config, that records every call in a session: tokens, charac
 gives it), linked into trajectories that export as ATIF-v1.7. `sandboxes llm sessions|cost|calls|trajectories|trajectory|
 growth|pricing` reads them. See [docs/llm.md](docs/llm.md).
 
+## Split-container verification (`sandboxes.verify`)
+
+Tamper-resistant two-container verification runtime shared by Greenhouse, Euphoria, Harbor, and Petunia Rubric. Runs the
+solver non-root (`cap_drop=ALL`, `no-new-privileges`), extracts **only** the exact regular files declared in
+`[[verification.artifacts]]`, destroys the solver container and solver-phase sidecars (Option-A teardown), boots a fresh
+solver image + fresh Compose sidecars + root Supervisor (`PR_SET_DUMPABLE=0`, unlinked ephemeral HMAC-SHA256 v1 key,
+per-call UID 65533 `env -i` / `python3 -I` workers with `/tmp`/`/var/tmp`/`/dev/shm` sweeping and pre/post SHA-256
+checks), runs tests in a separate `gh-verifier-base:latest` container with zero open ports over `VerifierClient`, and
+audits bridge traffic with host `tcpdump` (`GH_VERIFY_REQUIRE_NETMON=1` fails closed). See
+[docs/split_verifier.md](docs/split_verifier.md).
+
 ## several providers at once
 
 List as many providers as you like; a provider is used only if its API key is in the environment and it is

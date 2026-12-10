@@ -1,0 +1,38 @@
+# Shared minimal verifier base image (`gh-verifier-base:latest`).
+# Pre-bakes pytest + CTRF + Pydantic v2 + VerifierClient + common DB/HTTP clients
+# so ZERO packages are ever installed at grading time (`grade_time_installs = 0`).
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/opt/gh_verifier
+
+RUN pip install --no-cache-dir \
+    "pytest==8.3.5" \
+    "pytest-json-ctrf==0.3.5" \
+    "pydantic>=2.7,<3" \
+    "httpx>=0.27,<1" \
+    "requests>=2.32,<3" \
+    "pyyaml>=6,<7" \
+    "psycopg[binary]>=3.2,<4" \
+    "redis>=5,<6" \
+    "pymongo>=4.8,<5"
+
+RUN mkdir -p /opt/gh_verifier/sandboxes/verify/supervisor /tests /logs/verifier
+
+COPY sandboxes/clean_room.py /opt/gh_verifier/sandboxes/clean_room.py
+COPY sandboxes/verify/supervisor/__init__.py /opt/gh_verifier/sandboxes/verify/supervisor/__init__.py
+COPY sandboxes/verify/supervisor/protocol.py /opt/gh_verifier/sandboxes/verify/supervisor/protocol.py
+COPY sandboxes/verify/spec.py /opt/gh_verifier/sandboxes/verify/spec.py
+COPY sandboxes/verify/values.py /opt/gh_verifier/sandboxes/verify/values.py
+COPY sandboxes/verify/rpc.py /opt/gh_verifier/sandboxes/verify/rpc.py
+COPY sandboxes/verify/signing.py /opt/gh_verifier/sandboxes/verify/signing.py
+COPY sandboxes/verify/client.py /opt/gh_verifier/sandboxes/verify/client.py
+RUN printf '"""Minimal runtime package for gh-verifier-base."""\n' > /opt/gh_verifier/sandboxes/__init__.py \
+    && printf '"""Minimal verify client exports for gh-verifier-base."""\nfrom .client import VerifierClient\nfrom .rpc import EnvVar, InputFile, InvokeStep\nfrom .spec import IntegrityViolation\nfrom .values import from_typed_value, to_typed_value\n' > /opt/gh_verifier/sandboxes/verify/__init__.py \
+    && printf 'from sandboxes.verify import EnvVar, InputFile, IntegrityViolation, InvokeStep, VerifierClient, from_typed_value, to_typed_value\n\ndef get_client() -> VerifierClient:\n    return VerifierClient.from_env()\n' > /opt/gh_verifier/gh_verify.py \
+    && chmod -R a+rX,a-w /opt/gh_verifier
+
+WORKDIR /tests
+CMD ["sleep", "infinity"]
