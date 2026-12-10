@@ -127,7 +127,8 @@ class RawSandboxEnvironment(BaseEnvironment):
             return command
         who = shlex.quote(str(user))
         name = f'"$(getent passwd {who} | cut -d: -f1)"' if str(user).isdigit() else who
-        return f"su {name} -s /bin/bash -c {shlex.quote(command)}"
+        q = shlex.quote(command)
+        return f'if [ "$(id -un)" = {name} ]; then /bin/bash -c {q}; else su {name} -s /bin/bash -c {q}; fi'
 
     async def exec(self, command: str, cwd: str | None = None, env: dict[str, str] | None = None,
                    timeout_sec: int | None = None, user: str | int | None = None) -> ExecResult:
