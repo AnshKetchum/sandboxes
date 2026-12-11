@@ -253,8 +253,8 @@ def materialize_petunia_probes(
                 sol_script = tmp_sol / "solution" / "solve.sh"
                 if sol_script.is_file():
                     sol_script.chmod(0o755)
-                session.provider.upload_dir(str(tmp_sol / "solution"), "/solution")
-                session.provider.exec("bash /solution/solve.sh", cwd="/workspace", timeout=timeout_sec)
+                session.put_file(tmp_sol / "solution", "/solution", mode="dir", permissions="a+rX")
+                session.exec_as_solver("bash /solution/solve.sh", timeout=timeout_sec)
             finally:
                 shutil.rmtree(tmp_sol, ignore_errors=True)
             extracted = session.stop_and_extract(snap_dir)
