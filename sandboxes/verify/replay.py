@@ -148,7 +148,7 @@ def grade_snapshot_only(
             "kind": snapshot["kind"],
             "original_reward": snapshot["original_reward"],
             "new_reward": round(float(res.reward), 6),
-            "integrity_ok": bool(res.report.ok),
+            "integrity_ok": bool(res.report.passed),
             "timed_out": bool(res.timed_out),
             "failed_tests": failed_tests,
             "failed_count": len(failed_tests),

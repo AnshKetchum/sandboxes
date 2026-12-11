@@ -383,7 +383,7 @@ class VerificationStack:
                 try:
                     meta = json.loads(meta_p.read_text(encoding="utf-8"))
                     meta["original_reward"] = read_reward_file(out_dir)
-                    meta["integrity_ok"] = bool(report.ok)
+                    meta["integrity_ok"] = bool(report.passed)
                     meta_p.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
                 except Exception:
                     pass
