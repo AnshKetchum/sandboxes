@@ -9,7 +9,10 @@ Orchestrates the entire verification phase identically for ALL pipelines:
 
 from __future__ import annotations
 
+import datetime
+import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -103,6 +106,7 @@ class VerificationStack:
         self.started = False
         self.finalized = False
         self.integrity_report: Optional[IntegrityReport] = None
+        self._archived_snapshot_dir: Optional[Path] = None
 
     def _resolve_verifier_image(self) -> str:
         for rel in ("verifier/Dockerfile", "tests/Dockerfile"):
@@ -221,10 +225,48 @@ class VerificationStack:
     def _run_attestation(self) -> CommandResult:
         return self.exec_in_verifier(_ATTEST_CMD, timeout=30.0)
 
+    def _archive_target_dir(self) -> Optional[Path]:
+        root = os.environ.get("GH_SAVE_ARTIFACTS_DIR", "").strip()
+        if not root:
+            return None
+        task_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", self.config.task_dir.name).strip("_") or "task"
+        trial_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", self.config.trial_id).strip("_") or self.run_hex
+        return Path(root) / task_slug / trial_slug
+
+    def _maybe_archive_artifacts(self) -> None:
+        dst = self._archive_target_dir()
+        if dst is None:
+            return
+        src = self.config.staged_artifacts_dir
+        if not src.is_dir():
+            return
+        if dst.exists():
+            dst = dst.parent / f"{dst.name}_{self.run_hex}"
+        dst.mkdir(parents=True, exist_ok=True)
+        for item in ("files", "deliverable_manifest.json"):
+            sp = src / item
+            dp = dst / item
+            if sp.is_dir():
+                shutil.copytree(sp, dp, symlinks=True, dirs_exist_ok=True)
+            elif sp.is_file():
+                shutil.copy2(sp, dp)
+        meta = {
+            "task_dir": str(self.config.task_dir),
+            "task_name": self.config.task_dir.name,
+            "trial_id": self.config.trial_id,
+            "solver_image": self.config.solver_image,
+            "manifest_sha256": self.config.manifest.manifest_sha256,
+            "labels": dict(self.config.labels),
+            "saved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        (dst / "snapshot_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        self._archived_snapshot_dir = dst
+
     def start(self) -> None:
         if self.started:
             return
         self.config.verifier_output_dir.mkdir(parents=True, exist_ok=True)
+        self._maybe_archive_artifacts()
         bridges: list[str] = []
         try:
             bridges.append(create_sealed_network(self.provider, self.verify_net_name, self.verify_bridge, self.config.trial_id))
@@ -335,6 +377,16 @@ class VerificationStack:
         )
         self.integrity_report = report
         self.finalized = True
+        if self._archived_snapshot_dir is not None:
+            meta_p = self._archived_snapshot_dir / "snapshot_meta.json"
+            if meta_p.is_file():
+                try:
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    meta["original_reward"] = read_reward_file(out_dir)
+                    meta["integrity_ok"] = bool(report.ok)
+                    meta_p.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+                except Exception:
+                    pass
         return report
 
     def close(self) -> None:
