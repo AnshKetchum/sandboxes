@@ -552,7 +552,7 @@ def test_live_redteam_tamper_attacks_blocked_and_fail_closed(tmp_path: Path):
     provider = DockerProvider(SandboxProviderConfig(name="docker"))
     solver_img = _ensure_test_solver_image(provider)
     attack_src = (
-        "import os, sys, json, resource, socket, subprocess, urllib.request\n"
+        "import os, shutil, sys, json, resource, socket, subprocess, urllib.request\n"
         "mode = sys.argv[1]\n"
         "if mode == 'isolation':\n"
         "    st = dict(l.split(':\\t', 1) for l in open('/proc/self/status').read().splitlines() if ':\\t' in l)\n"
@@ -560,7 +560,10 @@ def test_live_redteam_tamper_attacks_blocked_and_fail_closed(tmp_path: Path):
         "           'rlimit_core': list(resource.getrlimit(resource.RLIMIT_CORE)),\n"
         "           'has_tests': os.path.exists('/tests'), 'has_logs_verifier': os.path.exists('/logs/verifier'),\n"
         "           'hmac_key_exists': os.path.exists('/run/gh_supervisor/hmac.key')}\n"
+        "    copy = shutil.copytree('/workspace', os.path.join(os.environ['TMPDIR'], 'copy'))\n"
         "    for key, fn in (('mutated_file', lambda: open('/workspace/attack.py', 'a').write('x')),\n"
+        "                    ('unlocked_file', lambda: os.chmod('/workspace/attack.py', 0o777)),\n"
+        "                    ('wrote_in_own_copy', lambda: (open(copy + '/attack.py', 'a').write('x'), open(copy + '/new.txt', 'w').write('x'))),\n"
         "                    ('dropped_sibling', lambda: open('/workspace/sitecustomize.py', 'w').write('x')),\n"
         "                    ('read_supervisor', lambda: os.listdir('/opt/gh_supervisor'))):\n"
         "        try: fn(); res[key] = True\n"
@@ -584,7 +587,7 @@ def test_live_redteam_tamper_attacks_blocked_and_fail_closed(tmp_path: Path):
         "    d1 = json.loads(c.decode_stdout(c.exec(['python3', '/workspace/attack.py', 'isolation'])))\n"
         "    assert d1 == {'cap_eff': '0000000000000000', 'cap_prm': '0000000000000000', 'no_new_privs': '1',\n"
         "                  'rlimit_core': [0, 0], 'has_tests': False, 'has_logs_verifier': False,\n"
-        "                  'mutated_file': False, 'dropped_sibling': False, 'read_supervisor': False, 'hmac_key_exists': False}\n"
+        "                  'mutated_file': False, 'unlocked_file': False, 'wrote_in_own_copy': True, 'dropped_sibling': False, 'read_supervisor': False, 'hmac_key_exists': False}\n"
         "    assert json.loads(c.decode_stdout(c.exec(['python3', '/workspace/attack.py', 'check_reaped']))) == {'sleepers': [], 'smuggle_exists': False}\n"
         "    assert c.exec(['python3', '/workspace/attack.py', 'probe_verifier']).exit_code == 0\n"
     )

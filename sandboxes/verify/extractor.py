@@ -43,6 +43,10 @@ class _SingleExtractResult:
     rejection: Optional[str] = None
     missing_required: bool = False
 
+# WHY: the owner is root and the worker is not, so nobody who runs solver code can write either way. Without the owner's write
+# bit a test's own copy of the workspace (`cp -a`, `shutil.copytree`) was read-only too, and a correct program failed in it.
+INJECTED_MODES = {"0444": "0644", "0555": "0755"}
+
 
 def _absent_entry(art: ArtifactSpec, mode_str: Literal["0444", "0555"]) -> ExtractedFileEntry:
     return ExtractedFileEntry(
@@ -186,7 +190,7 @@ class ArtifactExtractor:
     def inject_into_verification_solver(
         self, provider: DockerProvider, container_id: str, manifest: DeliverableManifest, staged_dir: Path
     ) -> None:
-        """Inject ONLY extracted regular files locked `root:root 0444/0555`, locking parents `0555`."""
+        """Inject ONLY extracted regular files locked `root:root 0644/0755`, locking parents `0755`."""
         files_root = Path(staged_dir) / "files"
         lock_dirs: set[str] = set()
 
@@ -211,7 +215,7 @@ class ArtifactExtractor:
                     raise SandboxOpenError(f"inject docker cp failed for {entry.path}: {cp.stderr[-500:]}")
                 lk = provider._docker(
                     "exec", "--user", "root", container_id, "sh", "-c",
-                    f"chown 0:0 {shlex.quote(entry.path)} && chmod {entry.mode} {shlex.quote(entry.path)}", timeout=30,
+                    f"chown 0:0 {shlex.quote(entry.path)} && chmod {INJECTED_MODES[entry.mode]} {shlex.quote(entry.path)}", timeout=30,
                 )
                 if lk.returncode != 0:
                     raise SandboxOpenError(f"inject chmod failed for {entry.path}: {lk.stderr[-500:]}")
@@ -224,7 +228,7 @@ class ArtifactExtractor:
             res = provider._docker(
                 "exec", "--user", "root", container_id, "sh", "-c",
                 f"if [ -d {shlex.quote(directory)} ]; then "
-                f"chown 0:0 {shlex.quote(directory)} && chmod 0555 {shlex.quote(directory)}; fi",
+                f"chown 0:0 {shlex.quote(directory)} && chmod 0755 {shlex.quote(directory)}; fi",
                 timeout=30,
             )
             if res.returncode != 0:
