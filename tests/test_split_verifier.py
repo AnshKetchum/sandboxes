@@ -678,3 +678,12 @@ def test_live_compose_sidecar_option_a_clean_restart(tmp_path: Path):
         assert res.report.passed is True and res.reward == 1.0
         if stack.netmon is not None and stack.netmon.available:
             assert any(s.sidecar == "kv" and s.packet_count > 0 for s in res.report.sidecar_traffic)
+
+
+def test_worker_process_limit_leaves_room_for_other_graders_on_the_host():
+    from sandboxes.verify.rpc import ExecRequest
+    from sandboxes.verify.supervisor.protocol import DEFAULT_NPROC_LIMIT
+
+    assert DEFAULT_NPROC_LIMIT >= 1024
+    assert ExecRequest(argv=["true"]).nproc_limit == DEFAULT_NPROC_LIMIT
+    assert ParsedInvokeRequest.parse({"language": "python", "workdir": "/workspace", "steps": [{}]}).nproc_limit == DEFAULT_NPROC_LIMIT

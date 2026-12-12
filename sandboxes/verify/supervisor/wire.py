@@ -8,6 +8,7 @@ from typing import Any
 
 if __package__:
     from .protocol import (
+        DEFAULT_NPROC_LIMIT,
         FORBIDDEN_ENV_KEYS,
         MAX_EXEC_TIMEOUT_SEC,
         MAX_NPROC_LIMIT,
@@ -19,6 +20,7 @@ if __package__:
     )
 else:
     from protocol import (
+        DEFAULT_NPROC_LIMIT,
         FORBIDDEN_ENV_KEYS,
         MAX_EXEC_TIMEOUT_SEC,
         MAX_NPROC_LIMIT,
@@ -173,7 +175,7 @@ class ParsedExecRequest:
             copy_workspace_writable=_require_bool(data.get("copy_workspace_writable", False), "copy_workspace_writable"),
             input_files=parse_staged_inputs(data.get("input_files")),
             capture_files=tuple(validate_relative_subpath(c, "capture_files") for c in raw_caps),
-            nproc_limit=_require_int(data.get("nproc_limit", 128), "nproc_limit", MIN_NPROC_LIMIT, MAX_NPROC_LIMIT),
+            nproc_limit=_require_int(data.get("nproc_limit", DEFAULT_NPROC_LIMIT), "nproc_limit", MIN_NPROC_LIMIT, MAX_NPROC_LIMIT),
         )
 
 
@@ -206,7 +208,7 @@ class ParsedStartServiceRequest:
             ready_path=ready_path,
             ready_timeout_sec=_require_float(data.get("ready_timeout_sec", 30.0), "ready_timeout_sec", 0.0, MAX_READY_TIMEOUT_SEC),
             copy_workspace_writable=_require_bool(data.get("copy_workspace_writable", False), "copy_workspace_writable"),
-            nproc_limit=_require_int(data.get("nproc_limit", 128), "nproc_limit", MIN_NPROC_LIMIT, MAX_NPROC_LIMIT),
+            nproc_limit=_require_int(data.get("nproc_limit", DEFAULT_NPROC_LIMIT), "nproc_limit", MIN_NPROC_LIMIT, MAX_NPROC_LIMIT),
         )
 
 
@@ -249,7 +251,7 @@ class ParsedInvokeRequest:
             steps=tuple(steps),
             env=parse_env_pairs(data.get("env")),
             timeout_sec=_require_float(data.get("timeout_sec", 60.0), "timeout_sec", 0.0, MAX_EXEC_TIMEOUT_SEC),
-            nproc_limit=_require_int(data.get("nproc_limit", 128), "nproc_limit", MIN_NPROC_LIMIT, MAX_NPROC_LIMIT),
+            nproc_limit=_require_int(data.get("nproc_limit", DEFAULT_NPROC_LIMIT), "nproc_limit", MIN_NPROC_LIMIT, MAX_NPROC_LIMIT),
         )
 
 

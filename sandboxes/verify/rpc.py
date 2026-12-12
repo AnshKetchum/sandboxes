@@ -15,7 +15,7 @@ from .spec import (
     validate_artifact_path,
     validate_relative_subpath,
 )
-from .supervisor.protocol import MAX_NPROC_LIMIT, MAX_READY_TIMEOUT_SEC, MIN_NPROC_LIMIT
+from .supervisor.protocol import DEFAULT_NPROC_LIMIT, MAX_NPROC_LIMIT, MAX_READY_TIMEOUT_SEC, MIN_NPROC_LIMIT
 from .values import ExceptionValue, MapEntry, TypedValue
 
 InvokeLanguage = Literal["python", "typescript"]
@@ -107,7 +107,7 @@ class ExecRequest(BaseModel):
     copy_workspace_writable: bool = False
     input_files: list[InputFile] = Field(default_factory=list)
     capture_files: list[str] = Field(default_factory=list)
-    nproc_limit: int = 128
+    nproc_limit: int = DEFAULT_NPROC_LIMIT
 
     @field_validator("argv")
     @classmethod
@@ -212,7 +212,7 @@ class StartServiceRequest(BaseModel):
     ready_path: str = "/health"
     ready_timeout_sec: float = 30.0
     copy_workspace_writable: bool = False
-    nproc_limit: int = 128
+    nproc_limit: int = DEFAULT_NPROC_LIMIT
 
     @field_validator("argv")
     @classmethod
@@ -302,7 +302,7 @@ class InvokeSequenceRequest(BaseModel):
     steps: list[InvokeStep]
     env: list[EnvVar] = Field(default_factory=list)
     timeout_sec: float = 60.0
-    nproc_limit: int = 128
+    nproc_limit: int = DEFAULT_NPROC_LIMIT
 
     @field_validator("steps")
     @classmethod

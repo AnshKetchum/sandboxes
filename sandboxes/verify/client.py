@@ -46,7 +46,7 @@ from .rpc import (
 )
 from .signing import sign_envelope, verify_envelope
 from .spec import IntegrityViolation, MAX_READ_ARTIFACT_BYTES
-from .supervisor.protocol import VERIFIER_VIOLATIONS_PATH
+from .supervisor.protocol import DEFAULT_NPROC_LIMIT, VERIFIER_VIOLATIONS_PATH
 
 TResp = TypeVar("TResp", bound=BaseModel)
 
@@ -211,7 +211,7 @@ class VerifierClient:
         copy_workspace_writable: bool = False,
         input_files: Sequence[InputFile] = (),
         capture_files: Sequence[str] = (),
-        nproc_limit: int = 128,
+        nproc_limit: int = DEFAULT_NPROC_LIMIT,
     ) -> ExecResponse:
         req = ExecRequest(
             argv=list(argv), cwd=cwd, env=[EnvVar(name=k, value=v) for k, v in (env or {}).items()],
@@ -253,7 +253,7 @@ class VerifierClient:
         ready_path: str = "/health",
         ready_timeout_sec: float = 30.0,
         copy_workspace_writable: bool = False,
-        nproc_limit: int = 128,
+        nproc_limit: int = DEFAULT_NPROC_LIMIT,
     ) -> StartServiceResponse:
         req = StartServiceRequest(
             argv=list(argv), port=port, cwd=cwd, env=[EnvVar(name=k, value=v) for k, v in (env or {}).items()],
@@ -273,7 +273,7 @@ class VerifierClient:
         steps: Sequence[InvokeStep],
         env: Optional[dict[str, str]] = None,
         timeout_sec: float = 60.0,
-        nproc_limit: int = 128,
+        nproc_limit: int = DEFAULT_NPROC_LIMIT,
     ) -> InvokeSequenceResponse:
         req = InvokeSequenceRequest(
             language=language, workdir=workdir, steps=list(steps),

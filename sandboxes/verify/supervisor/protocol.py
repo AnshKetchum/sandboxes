@@ -36,6 +36,9 @@ MAX_READ_ARTIFACT_BYTES = 2 * 1024 * 1024
 MAX_CAPTURE_FILE_BYTES = 2 * 1024 * 1024
 MAX_EXEC_TIMEOUT_SEC = 600.0
 MAX_READY_TIMEOUT_SEC = 120.0
+# Processes a worker may have. Linux counts RLIMIT_NPROC per user over the whole host, and every grader on a Docker host
+# runs as the same worker user, so a small limit makes busy neighbours fail an honest solution with EAGAIN.
+DEFAULT_NPROC_LIMIT = 1024
 MIN_NPROC_LIMIT = 8
 MAX_NPROC_LIMIT = 4096
 
