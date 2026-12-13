@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import posixpath
+import re
 import resource
 import shutil
 import signal
@@ -23,7 +24,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 if __package__:
     from .integrity import (
@@ -111,6 +112,20 @@ def _discover_world_writable_dirs(base_dirs: Sequence[Path] = SWEEP_TMP_DIRS) ->
             except OSError:
                 continue
     return tuple(found)
+
+
+# Variables of the image that a test command never gets: those the supervisor sets itself, the verifier's own, the cluster's, and
+# anything that may be a secret.
+_NOT_FOR_WORKERS = re.compile(
+    r"^(GH_|KUBERNETES_|SANDBOX|OPENROUTER|PATH$|HOME$|TMPDIR$|PWD$|OLDPWD$|SHLVL$|HOSTNAME$|USER$|LOGNAME$|TERM$|LANG$|LC_|_$|LD_PRELOAD$|LD_AUDIT$)"
+    r"|_SERVICE_(HOST|PORT)|_PORT(_|$)|KEY|TOKEN|SECRET|PASSW|CREDENTIAL")
+
+
+def get_image_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """What the task's image sets for its programs (GOPATH, PYTHONPATH, JAVA_HOME, ...): the solver worked with it, so the
+    tests do too. A value inside a home folder is left out: the worker cannot use another user's."""
+    return {name: value for name, value in environ.items()
+            if not _NOT_FOR_WORKERS.search(name) and "/home/" not in value and not value.startswith("/root")}
 
 
 def _sweep_worker_sysv_ipc(worker_uid: int) -> None:
@@ -303,6 +318,7 @@ class WorkerExecutor:
         self.worker_uid = worker_uid
         self.worker_gid = worker_gid
         self.base_path_env = base_path_env
+        self.image_env = get_image_env(os.environ)
         self.exec_lock = threading.Lock()
         self.service_mgr = ServiceManager(worker_uid)
         self.sweep_dirs = _discover_world_writable_dirs(SWEEP_TMP_DIRS)
@@ -314,6 +330,7 @@ class WorkerExecutor:
 
     def _build_env(self, req_dir: Path, extra_env: Sequence[EnvPair]) -> dict[str, str]:
         env = {
+            **self.image_env,
             "PATH": self.base_path_env,
             "HOME": str(req_dir / "home"),
             "TMPDIR": str(req_dir / "tmp"),
