@@ -1,6 +1,9 @@
 """Test commands see what the task's image sets for its programs, and nothing that belongs to the verifier, the cluster or a home folder."""
 
-from sandboxes.verify.supervisor.executor import get_image_env
+import os
+import pwd
+
+from sandboxes.verify.supervisor.executor import get_image_env, get_login_env
 
 
 def test_only_the_images_own_variables_reach_a_test_command():
@@ -11,3 +14,9 @@ def test_only_the_images_own_variables_reach_a_test_command():
         "CARGO_HOME": "/root/.cargo", "HOSTNAME": "pod", "LANG": "C",
     }
     assert get_image_env({**kept, **dropped}) == kept
+
+
+def test_a_command_knows_the_name_of_the_user_it_runs_as():
+    name = pwd.getpwuid(os.getuid()).pw_name
+    assert get_login_env(os.getuid()) == {"USER": name, "LOGNAME": name}
+    assert get_login_env(987654321) == {}       # an image without an entry for the worker

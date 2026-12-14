@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import posixpath
+import pwd
 import re
 import resource
 import shutil
@@ -126,6 +127,15 @@ def get_image_env(environ: Mapping[str, str]) -> dict[str, str]:
     tests do too. A value inside a home folder is left out: the worker cannot use another user's."""
     return {name: value for name, value in environ.items()
             if not _NOT_FOR_WORKERS.search(name) and "/home/" not in value and not value.startswith("/root")}
+
+
+def get_login_env(worker_uid: int) -> dict[str, str]:
+    """USER and LOGNAME as a login sets them. Programs fall back to a fixed name without them, which is not the worker's."""
+    try:
+        name = pwd.getpwuid(worker_uid).pw_name
+    except KeyError:
+        return {}
+    return {"USER": name, "LOGNAME": name}
 
 
 def _sweep_worker_sysv_ipc(worker_uid: int) -> None:
@@ -331,6 +341,7 @@ class WorkerExecutor:
     def _build_env(self, req_dir: Path, extra_env: Sequence[EnvPair]) -> dict[str, str]:
         env = {
             **self.image_env,
+            **get_login_env(self.worker_uid),
             "PATH": self.base_path_env,
             "HOME": str(req_dir / "home"),
             "TMPDIR": str(req_dir / "tmp"),
