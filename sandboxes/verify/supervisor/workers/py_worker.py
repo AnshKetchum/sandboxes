@@ -4,7 +4,9 @@
 Launched by Supervisor under `python3 -I` so solver files in `workdir` cannot shadow
 stdlib imports during bootstrap. Serializes ONLY exact built-in primitives/containers
 (`type(obj) is ...`); custom subclasses (like `AlwaysEqual` or `EvilInt(int)`) become
-opaque `HandleRef`s rather than spoofing plain primitive values.
+opaque `HandleRef`s rather than spoofing plain primitive values. The exception is a `dict` or
+`list` subclass that reads like its base (a dict with attribute access, a `defaultdict`, an `OrderedDict`): its
+stored items are the result, and it keeps its handle for later steps.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import json
 import math
 import os
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,12 @@ _JSON_DUMPS = json.dumps
 _DICT_ITEMS = dict.items
 _DICT_KEYS = dict.keys
 _OS_FDOPEN = os.fdopen
+_LIST_ITER = list.__iter__
+_ISSUBCLASS = issubclass
+_ORDERED = OrderedDict
+_ORDERED_ITEMS = OrderedDict.items
+_GETATTR = getattr
+_READING = ("__getitem__", "__iter__", "__len__", "__contains__", "__eq__")
 
 
 class HandleTable:
@@ -66,6 +75,13 @@ def _decode(val: dict[str, Any], handles: HandleTable) -> Any:
     raise ValueError(f"unsupported TypedValue kind: {kind!r}")
 
 
+def _reads_like(cls: type, base: type) -> bool:
+    """Whether `cls` is a subclass of `base` that reads its items as `base` does, so what it stores is what it shows."""
+    names = _READING + (("keys", "values", "items", "get") if base is dict else ())
+    known = _ORDERED if base is dict and _ISSUBCLASS(cls, _ORDERED) else base
+    return cls is not base and _ISSUBCLASS(cls, base) and all(_GETATTR(cls, name) is _GETATTR(known, name) for name in names)
+
+
 def _encode(obj: Any, handles: HandleTable, depth: int = 0) -> dict[str, Any]:
     if depth > 32:
         return handles.put(obj)
@@ -84,14 +100,14 @@ def _encode(obj: Any, handles: HandleTable, depth: int = 0) -> dict[str, Any]:
         return {"kind": "str", "value": obj}
     if exact in (bytes, bytearray):
         return {"kind": "bytes", "b64": _B64ENCODE(bytes(obj)).decode("ascii")}
-    if exact in (list, tuple):
-        return {"kind": "list", "items": [_encode(x, handles, depth + 1) for x in obj]}
-    if exact is dict and all(_TYPE(k) is str for k in _DICT_KEYS(obj)):
-        return {
-            "kind": "map",
-            "entries": [{"key": k, "value": _encode(v, handles, depth + 1)} for k, v in _DICT_ITEMS(obj)],
-        }
-    return handles.put(obj)
+    handle = None if exact in (list, tuple, dict) else handles.put(obj)       # later steps name handles by their order
+    if exact in (list, tuple) or _reads_like(exact, list):
+        items = _LIST_ITER(obj) if _ISSUBCLASS(exact, list) else obj
+        return {"kind": "list", "items": [_encode(x, handles, depth + 1) for x in items]}
+    if (exact is dict or _reads_like(exact, dict)) and all(_TYPE(k) is str for k in _DICT_KEYS(obj)):
+        items = _ORDERED_ITEMS(obj) if _ISSUBCLASS(exact, _ORDERED) else _DICT_ITEMS(obj)
+        return {"kind": "map", "entries": [{"key": k, "value": _encode(v, handles, depth + 1)} for k, v in items]}
+    return handle or handles.put(obj)
 
 
 def _resolve_dotted(module_name: str, symbol: str) -> Any:
